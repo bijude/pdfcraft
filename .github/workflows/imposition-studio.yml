@@ -1,9 +1,13 @@
 name: Imposition Studio downloads
 
-# Builds the standalone Imposition Studio app for Windows and Mac. Start it from the
-# Actions tab ("Run workflow"); the finished apps are on the run's page under Artifacts.
+# Builds the standalone Imposition Studio app for Windows and Mac. It runs when the app
+# changes on this branch (or from the Actions tab); the finished apps are on the run's page
+# under Artifacts.
 on:
   workflow_dispatch:
+  push:
+    branches: [spike/imposition-core]
+    paths: ["apps/imposition-studio/**", ".github/workflows/imposition-studio.yml"]
 
 jobs:
   build:
