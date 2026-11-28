@@ -235,6 +235,34 @@ impl Session {
         self.print_pdf_marked(id, settings, None)
     }
 
+    /// The document imposed onto press sheets by a prepress template (JSON, see `pdfcraft-prepress`):
+    /// saddle stitch, sequential, cut and collate or step and repeat, with marks and creep.
+    /// Printing must be allowed, and in high quality: the sheets carry the pages as vectors, so a
+    /// document that allows only low-resolution printing is refused rather than imposed unchanged.
+    /// Layers print as they are shown. Annotation appearances and signature status are not drawn.
+    pub fn impose_pdf(&self, id: DocId, template: &str) -> Result<Vec<u8>, EditError> {
+        let doc = self.get(id).ok_or(EditError::NoDocument)?;
+        if !doc.allows_printing() {
+            return Err(EditError::NotPermitted("printing"));
+        }
+        if doc.permissions().is_some_and(|p| !p.print_high_quality()) {
+            return Err(EditError::NotPermitted("high-quality printing"));
+        }
+        let template = pdfcraft_prepress::template::Template::from_json(template).map_err(EditError::Print)?;
+        let mut cos = match doc.editor.as_ref() {
+            Some(e) => e.cos.clone(),
+            None => {
+                pdfcraft_cos::Document::open_with_password(doc.bytes.clone(), doc.password.as_deref()).map_err(|e| EditError::Write(e.to_string()))?
+            }
+        };
+        if let Some(printed) = print_layer_states(&cos, &doc.info.layers) {
+            set_default_layer_state(&mut cos, &printed);
+        } else if !doc.config.layers.is_empty() {
+            set_default_layer_state(&mut cos, &doc.info.layers);
+        }
+        guard(|| pdfcraft_prepress::impose(&cos, &template)).map_err(EditError::Print)?.map_err(|e| EditError::Print(e.to_string()))
+    }
+
     /// Whether printer's marks fit around `pages` (0-based): [`pdfcraft_edit::add_printer_marks`]
     /// run on a scratch copy, so a page the marks would widen past the largest page a PDF can
     /// have is refused before anything (the Will Print actions) changes the document. The copy

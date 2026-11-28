@@ -488,6 +488,22 @@ impl Automation {
         }
         Ok(out)
     }
+
+    /// `doc_impose`: impose the document onto press sheets with a prepress template and save the
+    /// result to `path`.
+    pub(crate) fn doc_impose(&mut self, a: &Args) -> Result<Value> {
+        let id = self.doc(a)?.id;
+        let template = match a.get("template") {
+            Some(Value::String(text)) => text.clone(),
+            Some(object @ Value::Object(_)) => object.to_string(),
+            Some(_) => return Err(Args::wrong("template", "a template object or its JSON text")),
+            None => return Err(Args::missing("template")),
+        };
+        let path = self.resolve(a.str("path")?, true)?;
+        let bytes = self.session.impose_pdf(id, &template).map_err(failed)?;
+        write_atomic(&path, &bytes)?;
+        Ok(json!({ "path": path.to_string_lossy(), "bytes": bytes.len() }))
+    }
 }
 
 /// Where `doc_print` sends the sheets: a print-ready PDF file, or a printer's queue.

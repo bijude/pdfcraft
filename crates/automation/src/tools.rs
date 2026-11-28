@@ -824,6 +824,19 @@ pub fn tools() -> Vec<ToolDef> {
             }),
             &["doc"],
         )),
+        t(
+            "doc_impose",
+            "Impose onto press sheets",
+            "Prepress: lay the document out on press sheets from a template and save the result as a PDF at path. template is an object (or its JSON text) with version 1, sheet.size [width, height] in millimetres (optional sheet.margin), layout.kind one of saddle_stitch, sequential, cut_and_collate or step_repeat (sequential and cut_and_collate also take layout.cols and layout.rows), gutter (a number of millimetres or \"auto\"), marks {crop: none|outside|every_page, offset, length, fold}, bleed.size, creep.per_sheet (millimetres each sheet's pages move away from the spine, per sheet in from the innermost), and overrides: a list of {side: front|back|both, sheet: 1-based number or \"all\", cell: 0-based index, page: \"empty\", \"rotate180\" or a source page number}. All source pages must be the same size. Annotations are not drawn on the sheets. Needs printing to be allowed in high quality. The document itself is not changed.",
+        )
+        .with(schema(
+            json!({
+                "doc": doc(),
+                "template": { "type": ["object", "string"], "description": "The imposition template, as an object or as JSON text." },
+                "path": { "type": "string", "description": "Where to save the imposed PDF." }
+            }),
+            &["doc", "template", "path"],
+        )),
         t("content_list", "List added content", "Text and images added with page_add_text/page_add_image (or Edit a PDF ▸ Add content), per page with a 1-based index, rect (points from the top-left of the page), and text style; text painted in gray or CMYK also has gray (its level) or cmyk ([c, m, y, k]).")
             .ro()
             .with(schema(json!({ "doc": doc() }), &["doc"])),
