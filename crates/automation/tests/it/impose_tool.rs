@@ -85,3 +85,20 @@ fn the_output_stays_inside_the_root() {
     let template = json!({ "version": 1, "sheet": { "size": [450, 320] }, "layout": { "kind": "saddle_stitch" } });
     assert!(a.call("doc_impose", &json!({ "doc": doc, "template": template, "path": "../escaped.pdf" })).is_err());
 }
+
+#[test]
+fn a_folder_batch_imposes_every_pdf_and_needs_a_template() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("hot")).unwrap();
+    std::fs::write(dir.path().join("hot/a.pdf"), pdf(12)).unwrap();
+    std::fs::write(dir.path().join("hot/b.pdf"), pdf(4)).unwrap();
+    let mut a = Automation::new().with_root(dir.path()).unwrap();
+    let template = json!({ "version": 1, "sheet": { "size": [450, 320] }, "layout": { "kind": "saddle_stitch" } });
+    let r = tool(&mut a, "doc_batch", json!({ "paths": ["hot"], "steps": ["impose"], "out_dir": "sheets", "template": template }));
+    assert_eq!((r["completed"].as_u64(), r["failed"].as_u64()), (Some(2), Some(0)), "{r}");
+    let doc = open(&mut a, "sheets/a.pdf");
+    let info = tool(&mut a, "doc_info", json!({ "doc": doc }));
+    assert_eq!(info["document"]["pages"].as_u64(), Some(6), "{info}");
+    assert!(a.call("doc_batch", &json!({ "paths": ["hot"], "steps": ["impose"], "out_dir": "other" })).is_err(), "impose without a template");
+    assert!(a.call("doc_batch", &json!({ "paths": ["hot"], "steps": ["optimize"], "out_dir": "other", "template": template })).is_err());
+}

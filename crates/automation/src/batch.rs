@@ -19,6 +19,8 @@ struct Recipe<'a> {
     images: optimize::ImageSettings,
     mono: optimize::MonoSettings,
     ocr: ocr::OcrSettings,
+    /// The press-sheet template (JSON text) of the `impose` step.
+    template: Option<String>,
     /// The calling session's JavaScript preference, carried into each file's own session.
     javascript: bool,
 }
@@ -28,19 +30,31 @@ impl<'a> Recipe<'a> {
     /// `auto`'s session.
     fn parse(auto: &Automation, args: &'a Args) -> Result<Self> {
         let steps = args.strs("steps")?;
-        if steps.is_empty() || steps.len() > 3 {
-            return Err(Args::wrong("steps", "one to three unique steps: convert, ocr, optimize"));
+        if steps.is_empty() || steps.len() > 4 {
+            return Err(Args::wrong("steps", "one to four unique steps: convert, ocr, optimize, impose"));
         }
         let mut seen = HashSet::new();
         for (i, step) in steps.iter().enumerate() {
-            if !matches!(*step, "convert" | "ocr" | "optimize") || !seen.insert(*step) || (*step == "convert" && i != 0) {
-                return Err(Args::wrong("steps", "unique convert/ocr/optimize steps, with convert first when present"));
+            let misplaced = (*step == "convert" && i != 0) || (*step == "impose" && i + 1 != steps.len());
+            if !matches!(*step, "convert" | "ocr" | "optimize" | "impose") || !seen.insert(*step) || misplaced {
+                return Err(Args::wrong("steps", "unique convert/ocr/optimize/impose steps, with convert first and impose last when present"));
             }
         }
         for (keys, step) in [(&["ppi", "quality"][..], "optimize"), (&["dpi", "language", "skip_text_pages"][..], "ocr")] {
             if !steps.contains(&step) && keys.iter().any(|k| args.get(k).is_some()) {
                 return Err(failed(format!("{} settings need the {step} step", keys.join("/"))));
             }
+        }
+        let template = match args.get("template") {
+            None => None,
+            Some(Value::String(text)) => Some(text.clone()),
+            Some(object @ Value::Object(_)) => Some(object.to_string()),
+            Some(_) => return Err(Args::wrong("template", "a template object or its JSON text")),
+        };
+        match (steps.contains(&"impose"), template.is_some()) {
+            (true, false) => return Err(Args::missing("template")),
+            (false, true) => return Err(failed("template needs the impose step")),
+            _ => {}
         }
         let mut images = optimize::ImageSettings::REDUCE;
         let mut mono = optimize::MonoSettings::REDUCE;
@@ -64,7 +78,7 @@ impl<'a> Recipe<'a> {
         if args.opt_num("dpi")?.is_some_and(|dpi| !(72.0..=600.0).contains(&dpi)) {
             return Err(Args::wrong("dpi", "72 to 600"));
         }
-        Ok(Self { steps, images, mono, ocr: auto.ocr_settings(args)?, javascript: auto.session.javascript() })
+        Ok(Self { steps, images, mono, ocr: auto.ocr_settings(args)?, template, javascript: auto.session.javascript() })
     }
 
     fn accepts(&self, path: &Path) -> bool {
@@ -109,6 +123,13 @@ impl<'a> Recipe<'a> {
                     if candidate.len() < bytes.len() {
                         bytes = candidate;
                     }
+                }
+                "impose" => {
+                    let template = self.template.as_deref().ok_or_else(|| failed("the impose step needs a template"))?;
+                    let id = session.open(name, None, bytes.clone(), None).map_err(failed)?;
+                    let sheets = session.impose_pdf(id, template).map_err(failed);
+                    session.close(id);
+                    bytes = Arc::new(sheets?);
                 }
                 _ => return Err(failed("unknown batch step")),
             }

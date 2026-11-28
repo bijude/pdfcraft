@@ -21,11 +21,15 @@ folder are retained inside the output folder. Files encountered more than once
 through overlapping selections run once; the first selection determines their
 relative output path. Processing order is sorted by input path.
 
-Steps are `convert`, `ocr` and `optimize`, each at most once. `convert`, when used,
-must come first. Conversion uses the same supported extensions as Create PDF;
+Steps are `convert`, `ocr`, `optimize` and `impose`, each at most once. `convert`, when used,
+must come first and `impose` last. Conversion uses the same supported extensions as Create PDF;
 new engine importers become available here automatically. Without `convert`,
 only `.pdf` inputs are processed. Unsupported extensions are reported as skipped.
 
+- `impose` lays each PDF out on press sheets from a template (`--template file.json`, or
+  `template` in the tool call, as an object or JSON text); it is required with this step and
+  refused without it. Each file gets its own sheets file in `out_dir`; run it from a
+  scheduler or a loop over a hot folder.
 - `optimize` uses Reduce File Size settings: JPEG quality 60, resampling to 150 ppi
   above 225 ppi (black-and-white images to 300 ppi above 450 ppi, stored as CCITT
   Group 4 when smaller), plus the existing document cleanup. `--ppi` (9–1600) sets the

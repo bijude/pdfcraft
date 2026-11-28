@@ -14,6 +14,7 @@ const OPTIONS: &[OptionSpec] = &[
     OptionSpec { name: "--quality", takes_value: true },
     OptionSpec { name: "--dpi", takes_value: true },
     OptionSpec { name: "--language", takes_value: true },
+    OptionSpec { name: "--template", takes_value: true },
     OptionSpec { name: "--ocr-all-pages", takes_value: false },
 ];
 
@@ -38,7 +39,7 @@ pub(super) fn run(args: &[String]) -> Result<(), CliError> {
         }
         i += 1;
     }
-    let steps: Vec<_> = flag(args, "--steps").ok_or("batch: missing --steps (convert, ocr, optimize)")?.split(',').collect();
+    let steps: Vec<_> = flag(args, "--steps").ok_or("batch: missing --steps (convert, ocr, optimize, impose)")?.split(',').collect();
     let out = flag(args, "--out-dir").ok_or("batch: missing --out-dir")?;
     let mut params =
         json!({"paths":paths,"steps":steps,"out_dir":out,"recursive":seen.contains("--recursive"),"stop_on_error":seen.contains("--stop-on-error")});
@@ -46,6 +47,10 @@ pub(super) fn run(args: &[String]) -> Result<(), CliError> {
         if let Some(v) = flag(args, option) {
             params[key] = serde_json::from_str(v).map_err(|_| format!("batch: {option} needs a number"))?;
         }
+    }
+    if let Some(file) = flag(args, "--template") {
+        // The template is a file on the caller's own command line, read here and sent as text.
+        params["template"] = json!(std::fs::read_to_string(file).map_err(|e| format!("batch: --template {file}: {e}"))?);
     }
     if let Some(lang) = flag(args, "--language") {
         params["language"] = json!(lang);
