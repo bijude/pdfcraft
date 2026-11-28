@@ -1,0 +1,111 @@
+//! Imposing a real PDF: page order on the sheets, sheet size, and rejected input.
+
+use std::sync::Arc;
+
+use pdfcraft_cos::{DecodeBudget, Document};
+use pdfcraft_prepress::{impose, template::Template};
+
+/// An A4 source whose page `i` draws the text `i`, written by hand with correct offsets.
+fn source(pages: usize) -> Vec<u8> {
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    let mut obj = |out: &mut Vec<u8>, body: String| {
+        offsets.push(out.len());
+        out.extend(format!("{} 0 obj\n{body}\nendobj\n", offsets.len()).bytes());
+    };
+    obj(&mut out, "<< /Type /Catalog /Pages 2 0 R >>".into());
+    let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", 4 + i * 2)).collect();
+    obj(&mut out, format!("<< /Type /Pages /Kids [{}] /Count {pages} >>", kids.join(" ")));
+    obj(&mut out, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into());
+    for i in 0..pages {
+        obj(
+            &mut out,
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>", 5 + i * 2),
+        );
+        let c = format!("BT /F1 40 Tf 100 400 Td ({}) Tj ET", i + 1);
+        obj(&mut out, format!("<< /Length {} >>\nstream\n{c}\nendstream", c.len()));
+    }
+    let xref = out.len();
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).bytes());
+    for o in &offsets {
+        out.extend(format!("{o:010} 00000 n \n").bytes());
+    }
+    out.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", offsets.len() + 1).bytes());
+    out
+}
+
+fn template(json: &str) -> Template {
+    Template::from_json(json).expect("template")
+}
+
+/// Source page numbers drawn on each output page, in drawing order (from the `/P<n> Do` calls).
+fn drawn(pdf: Vec<u8>) -> Vec<Vec<usize>> {
+    let doc = Document::open(Arc::new(pdf)).expect("output opens");
+    pdfcraft_model::pages(&doc)
+        .iter()
+        .map(|p| {
+            let contents = p.dict.get(b"Contents").expect("contents");
+            let mut text = Vec::new();
+            for d in DecodeBudget::page().decode_contents(&doc, contents).into_iter().flatten() {
+                text.extend(d);
+            }
+            let text = String::from_utf8_lossy(&text).into_owned();
+            text.split("/P").skip(1).filter_map(|s| s.split_whitespace().next()?.parse::<usize>().ok().map(|i| i + 1)).collect()
+        })
+        .collect()
+}
+
+const BOOKLET: &str = r#"{"version":1,"sheet":{"size":[450,320]},"layout":{"kind":"saddle_stitch"}}"#;
+
+#[test]
+fn booklet_puts_the_last_page_beside_the_first() {
+    let src = Document::open(Arc::new(source(12))).expect("source opens");
+    let out = impose(&src, &template(BOOKLET)).expect("imposes");
+    let sheets = drawn(out);
+    assert_eq!(sheets.len(), 6, "3 sheets, two sides each");
+    assert_eq!(sheets[0], vec![12, 1]);
+    assert_eq!(sheets[1], vec![2, 11]);
+}
+
+#[test]
+fn every_source_page_is_placed_exactly_once() {
+    let src = Document::open(Arc::new(source(10))).expect("source opens");
+    let sheets = drawn(impose(&src, &template(BOOKLET)).expect("imposes"));
+    let mut all: Vec<usize> = sheets.into_iter().flatten().collect();
+    all.sort_unstable();
+    assert_eq!(all, (1..=10).collect::<Vec<_>>(), "10 pages pad to 12 with blanks; none is dropped or repeated");
+}
+
+#[test]
+fn an_empty_override_removes_that_page_from_its_sheet() {
+    let t = template(
+        r#"{"version":1,"sheet":{"size":[450,320]},"layout":{"kind":"saddle_stitch"},"overrides":[{"side":"front","sheet":1,"cell":1,"page":"empty"}]}"#,
+    );
+    let src = Document::open(Arc::new(source(8))).expect("source opens");
+    let sheets = drawn(impose(&src, &t).expect("imposes"));
+    assert_eq!(sheets[0], vec![8], "page 1 was emptied");
+}
+
+#[test]
+fn step_and_repeat_fits_more_than_one_copy() {
+    let t = template(r#"{"version":1,"sheet":{"size":[450,320],"margin":10},"layout":{"kind":"step_repeat"},"gutter":5}"#);
+    let src = Document::open(Arc::new(source(1))).expect("source opens");
+    let sheets = drawn(impose(&src, &t).expect("imposes"));
+    assert_eq!(sheets.len(), 1);
+    assert!(sheets[0].len() > 1, "an A4 page repeats on a 450x320 sheet");
+}
+
+#[test]
+fn a_page_larger_than_the_sheet_is_refused_with_a_reason() {
+    let t = template(r#"{"version":1,"sheet":{"size":[100,100]},"layout":{"kind":"step_repeat"}}"#);
+    let src = Document::open(Arc::new(source(1))).expect("source opens");
+    let err = impose(&src, &t).expect_err("does not fit");
+    assert!(err.to_string().contains("does not fit"), "{err}");
+}
+
+#[test]
+fn an_override_naming_a_missing_page_is_refused() {
+    let t = template(r#"{"version":1,"sheet":{"size":[450,320]},"layout":{"kind":"saddle_stitch"},"overrides":[{"cell":0,"page":99}]}"#);
+    let src = Document::open(Arc::new(source(4))).expect("source opens");
+    assert!(impose(&src, &t).is_err());
+}

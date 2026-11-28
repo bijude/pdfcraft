@@ -1,0 +1,275 @@
+//! Writes the imposed sheets as a new PDF from an open [`Document`]: each source page becomes a
+//! Form XObject, and every sheet side places forms by matrix, with crop and fold marks drawn on top.
+
+use std::collections::BTreeSet;
+
+use pdfcraft_content::Matrix;
+use pdfcraft_cos::{DecodeBudget, Dict, Document, ObjRef, Object, SaveOptions, Stream, write_full};
+
+use crate::geometry::CropStyle;
+use crate::layout::{Rotation, best_fit, creep_shift};
+use crate::order::{Cell, cut_and_collate, saddle_stitch, sequential};
+use crate::placement::{Line, Rect, crop_marks, fold_marks, place_grid};
+use crate::template::{Action, Kind, Side, Template};
+
+const PT: f64 = 72.0 / 25.4;
+
+#[derive(Debug, thiserror::Error)]
+pub enum PrepressError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Cos(#[from] pdfcraft_cos::CosError),
+}
+
+fn invalid<T>(msg: impl Into<String>) -> Result<T, PrepressError> {
+    Err(PrepressError::Invalid(msg.into()))
+}
+
+/// One side of one sheet: its 0-based sheet number, the page in each cell, and which cells turn 180°.
+struct SideSpec {
+    sheet: u32,
+    cells: Vec<Cell>,
+    flip: Vec<bool>,
+}
+
+fn n(v: f64) -> String {
+    let s = format!("{v:.4}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".into() } else { s.into() }
+}
+
+fn base_sides(kind: Kind, pages: u32, cells: u32) -> Vec<SideSpec> {
+    let plain = |sheet: u32, cells: Vec<Cell>| SideSpec { sheet, flip: vec![false; cells.len()], cells };
+    match kind {
+        Kind::SaddleStitch => saddle_stitch(pages).into_iter().zip(0u32..).flat_map(|(s, i)| [plain(i, s.front), plain(i, s.back)]).collect(),
+        Kind::Sequential => sequential(pages, cells).into_iter().zip(0u32..).map(|(c, i)| plain(i, c)).collect(),
+        Kind::CutAndCollate => cut_and_collate(pages, cells).into_iter().zip(0u32..).map(|(c, i)| plain(i, c)).collect(),
+        Kind::StepRepeat => (0..pages).map(|i| plain(i, vec![Some(i + 1); cells as usize])).collect(),
+    }
+}
+
+fn apply_overrides(sides: &mut [SideSpec], t: &Template, pages: u32) -> Result<(), PrepressError> {
+    let saddle = t.kind == Kind::SaddleStitch;
+    for o in &t.overrides {
+        for (idx, side) in sides.iter_mut().enumerate() {
+            let back = saddle && idx % 2 == 1;
+            let side_ok = match o.side {
+                Side::Both => true,
+                Side::Front => !back,
+                Side::Back => back,
+            };
+            let cell = o.cell as usize;
+            if !side_ok || o.sheet.is_some_and(|s| s != side.sheet + 1) || cell >= side.cells.len() {
+                continue;
+            }
+            match o.action {
+                Action::Empty => side.cells[cell] = None,
+                Action::Page(p) if p == 0 || p > pages => {
+                    return invalid(format!("override page {p} is outside the {pages}-page source"));
+                }
+                Action::Page(p) => side.cells[cell] = Some(p),
+                Action::Rotate180 => side.flip[cell] = true,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The form for one source page: its content wrapped in q/Q, BBox = crop box, own Resources shared by reference.
+fn page_form(doc: &mut Document, page: &pdfcraft_model::Page, number: usize) -> Result<ObjRef, PrepressError> {
+    let mut body = Vec::new();
+    if let Some(contents) = page.dict.get(b"Contents") {
+        let mut budget = DecodeBudget::page();
+        for data in budget.decode_contents(doc, contents) {
+            match data {
+                Ok(d) => {
+                    body.extend_from_slice(&d);
+                    body.push(b' ');
+                }
+                Err(_) if budget.remaining() == 0 => return invalid(format!("page {number} has more content than can be imposed")),
+                Err(_) => {}
+            }
+        }
+    }
+    let mut wrapped = b"q\n".to_vec();
+    wrapped.extend_from_slice(&body);
+    wrapped.extend_from_slice(b"\nQ\n");
+    let crop = page.crop(doc);
+    let mut d = Dict::new();
+    d.set(b"Type".to_vec(), Object::name("XObject"));
+    d.set(b"Subtype".to_vec(), Object::name("Form"));
+    d.set(b"BBox".to_vec(), Object::Array(crop.iter().map(|v| Object::Real(*v)).collect()));
+    d.set(b"Resources".to_vec(), page.dict.get(b"Resources").cloned().unwrap_or_else(|| Object::Dict(Dict::new())));
+    if let Some(g) = page.dict.get(b"Group") {
+        d.set(b"Group".to_vec(), g.clone());
+    }
+    Ok(doc.add(Object::Stream(Stream::flate(d, &wrapped))))
+}
+
+/// Sheet-space matrix placing a display-space page (origin at its corner, size `dw` x `dh` points)
+/// into cell `r`. `rotated` turns the page a quarter turn, `flip` a half turn.
+fn cell_matrix(r: Rect, rotated: bool, flip: bool) -> [f64; 6] {
+    let (x, y, w, h) = (r.x * PT, r.y * PT, r.w * PT, r.h * PT);
+    match (rotated, flip) {
+        (false, false) => [1.0, 0.0, 0.0, 1.0, x, y],
+        (false, true) => [-1.0, 0.0, 0.0, -1.0, x + w, y + h],
+        (true, false) => [0.0, 1.0, -1.0, 0.0, x + w, y],
+        (true, true) => [0.0, -1.0, 1.0, 0.0, x, y + h],
+    }
+}
+
+fn mark_lines(t: &Template, sheet: (f64, f64), cells: &[Rect]) -> Vec<Line> {
+    let mut marks = Vec::new();
+    if t.fold {
+        marks.extend(fold_marks(sheet.0, sheet.1, 5.0, 5.0));
+    }
+    if t.crop != CropStyle::None {
+        for r in cells {
+            marks.extend(crop_marks(*r, t.crop_offset, t.crop_length));
+        }
+    }
+    marks
+}
+
+/// Everything the sheet-writing loop needs that does not change between sides.
+struct Job<'a> {
+    t: &'a Template,
+    cols: u32,
+    rows: u32,
+    cell_mm: (f64, f64),
+    rotated: bool,
+    gutter: f64,
+    total_sheets: u32,
+    forms: &'a [ObjRef],
+    to_display: &'a [Matrix],
+}
+
+/// The content stream and the page indices it draws, for one side.
+fn side_content(job: &Job<'_>, side: &SideSpec, side_flip: &[bool]) -> (String, BTreeSet<usize>) {
+    let t = job.t;
+    let mut cells = place_grid(t.sheet_w, t.sheet_h, job.cell_mm.0, job.cell_mm.1, job.cols, job.rows, job.gutter);
+    if t.kind == Kind::SaddleStitch {
+        let shift = creep_shift(side.sheet, job.total_sheets, t.creep);
+        if let [left, right] = cells.as_mut_slice() {
+            left.x -= shift;
+            right.x += shift;
+        }
+    }
+    let mut c = String::new();
+    let mut used = BTreeSet::new();
+    for ((r, cell), flip) in cells.iter().zip(&side.cells).zip(side_flip) {
+        let Some(pg) = cell else { continue };
+        let idx = (*pg as usize).saturating_sub(1);
+        let Some(inv) = job.to_display.get(idx) else { continue };
+        used.insert(idx);
+        let [a, b, cc, d, e, f] = cell_matrix(*r, job.rotated, *flip);
+        let [ua, ub, uc, ud, ue, uf] = inv.0;
+        c.push_str(&format!(
+            "q {} {} {} {} {} {} cm {} {} {} {} {} {} cm /P{idx} Do Q\n",
+            n(a),
+            n(b),
+            n(cc),
+            n(d),
+            n(e),
+            n(f),
+            n(ua),
+            n(ub),
+            n(uc),
+            n(ud),
+            n(ue),
+            n(uf)
+        ));
+    }
+    c.push_str("0.25 w 0 0 0 RG\n");
+    for l in mark_lines(t, (t.sheet_w, t.sheet_h), &cells) {
+        c.push_str(&format!("{} {} m {} {} l S\n", n(l.x1 * PT), n(l.y1 * PT), n(l.x2 * PT), n(l.y2 * PT)));
+    }
+    (c, used)
+}
+
+fn check_uniform(sizes: &[(f64, f64)]) -> Result<(f64, f64), PrepressError> {
+    let Some(&(w, h)) = sizes.first() else { return invalid("the source has no pages") };
+    if sizes.iter().any(|&(pw, ph)| (pw - w).abs() > 0.5 * PT || (ph - h).abs() > 0.5 * PT) {
+        return invalid("mixed page sizes are not supported yet");
+    }
+    Ok((w, h))
+}
+
+/// Impose `src` with template `t`. The result is a new, unencrypted PDF.
+pub fn impose(src: &Document, t: &Template) -> Result<Vec<u8>, PrepressError> {
+    let pages = pdfcraft_model::pages(src);
+    let sizes: Vec<(f64, f64)> = pages.iter().map(|p| p.display_size(src)).collect();
+    let (pw_pt, ph_pt) = check_uniform(&sizes)?;
+    let (pw, ph) = (pw_pt / PT, ph_pt / PT);
+    let count = u32::try_from(pages.len()).map_err(|_| PrepressError::Invalid("too many pages".into()))?;
+    let gutter = t.effective_gutter();
+    let (mut cols, mut rows, mut rotated) = (t.cols, t.rows, false);
+    if t.kind == Kind::StepRepeat {
+        let fit = best_fit(t.sheet_w - 2.0 * t.margin, t.sheet_h - 2.0 * t.margin, pw, ph, gutter);
+        if fit.count() == 0 {
+            return invalid("the page does not fit on the sheet inside the margins");
+        }
+        (cols, rows, rotated) = (fit.cols, fit.rows, fit.rotation == Rotation::Quarter);
+    }
+    let mut sides = base_sides(t.kind, count, cols * rows);
+    apply_overrides(&mut sides, t, count)?;
+    let total_sheets =
+        if t.kind == Kind::SaddleStitch { u32::try_from(sides.len() / 2).unwrap_or(0) } else { u32::try_from(sides.len()).unwrap_or(0) };
+
+    let mut doc = src.clone();
+    let mut forms = Vec::with_capacity(pages.len());
+    for (i, p) in pages.iter().enumerate() {
+        forms.push(page_form(&mut doc, p, i + 1)?);
+    }
+    let to_display: Vec<Matrix> = pages.iter().map(|p| Matrix(p.view_matrix(src)).invert().unwrap_or_default()).collect();
+    let cell_mm = if rotated { (ph, pw) } else { (pw, ph) };
+    let job = Job { t, cols, rows, cell_mm, rotated, gutter, total_sheets, forms: &forms, to_display: &to_display };
+
+    let pages_root = doc.add(Object::Null);
+    let mut kids = Vec::new();
+    for side in &sides {
+        let (content, used) = side_content(&job, side, &side.flip);
+        let mut xo = Dict::new();
+        for idx in used {
+            if let Some(form) = job.forms.get(idx) {
+                xo.set(format!("P{idx}").into_bytes(), Object::Ref(*form));
+            }
+        }
+        let contents = doc.add(Object::Stream(Stream::flate(Dict::new(), content.as_bytes())));
+        let mut res = Dict::new();
+        res.set(b"XObject".to_vec(), Object::Dict(xo));
+        let mut p = Dict::new();
+        p.set(b"Type".to_vec(), Object::name("Page"));
+        p.set(b"Parent".to_vec(), Object::Ref(pages_root));
+        let media = [0.0, 0.0, t.sheet_w * PT, t.sheet_h * PT];
+        p.set(b"MediaBox".to_vec(), Object::Array(media.iter().map(|v| Object::Real(*v)).collect()));
+        p.set(b"Resources".to_vec(), Object::Dict(res));
+        p.set(b"Contents".to_vec(), Object::Ref(contents));
+        kids.push(Object::Ref(doc.add(Object::Dict(p))));
+    }
+    finish(src, doc, pages_root, kids)
+}
+
+/// Page tree, catalog (keeping the layer configuration), and the written file.
+fn finish(src: &Document, mut doc: Document, pages_root: ObjRef, kids: Vec<Object>) -> Result<Vec<u8>, PrepressError> {
+    let mut tree = Dict::new();
+    tree.set(b"Type".to_vec(), Object::name("Pages"));
+    tree.set(b"Count".to_vec(), Object::Int(i64::try_from(kids.len()).unwrap_or(0)));
+    tree.set(b"Kids".to_vec(), Object::Array(kids));
+    doc.set(pages_root, Object::Dict(tree));
+    let mut cat = Dict::new();
+    cat.set(b"Type".to_vec(), Object::name("Catalog"));
+    cat.set(b"Pages".to_vec(), Object::Ref(pages_root));
+    let layers = src.trailer().get(b"Root").and_then(|r| src.resolve(r).as_dict().and_then(|root| root.get(b"OCProperties").cloned()));
+    if let Some(layers) = layers {
+        cat.set(b"OCProperties".to_vec(), layers);
+    }
+    let root = doc.add(Object::Dict(cat));
+    doc.trailer_mut().set(b"Root".to_vec(), Object::Ref(root));
+    doc.trailer_mut().remove(b"Info");
+    if doc.trailer().contains(b"Encrypt") {
+        doc.remove_encryption();
+    }
+    Ok(write_full(&doc, &SaveOptions::default())?)
+}

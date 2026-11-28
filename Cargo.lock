@@ -6552,6 +6552,12 @@ dependencies = [
 [[package]]
 name = "pdfcraft-prepress"
 version = "0.22.0"
+dependencies = [
+ "pdfcraft-content",
+ "pdfcraft-cos",
+ "pdfcraft-model",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "pdfcraft-print"
