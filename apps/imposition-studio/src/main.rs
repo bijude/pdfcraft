@@ -1,3 +1,4 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
 //! Imposition Studio: open a PDF, choose how it lies on the press sheet, look at the sheets, save them.
 
 mod draft;
