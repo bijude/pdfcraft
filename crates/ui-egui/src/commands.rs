@@ -761,6 +761,7 @@ impl PdfCraftApp {
                 self.open_marks(ctx, pdfcraft_engine::MarkKind::HeaderFooter, false);
             }
             "prepress.marks" => self.open_printer_marks(ctx),
+            "prepress.impose" => self.open_impose(ctx),
             "edit.header_footer.remove" | "edit.watermark.remove" | "edit.background.remove" | "prepress.marks.remove" => {
                 use pdfcraft_engine::MarkKind as K;
                 let kind = match id {

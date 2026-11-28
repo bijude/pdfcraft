@@ -113,6 +113,7 @@ pub use dialogs::bookmark_styles_ui;
 use dialogs::comment_props;
 use dialogs::convert_colours_ui;
 use dialogs::hairlines_ui;
+use dialogs::impose_ui;
 use dialogs::marks_ui;
 use dialogs::pageboxes;
 use dialogs::printer_marks_ui;
@@ -674,6 +675,7 @@ pub struct PdfCraftApp {
     /// Word Count's options, kept between showings.
     pub(crate) word_count_options: word_count_ui::WordCountOptions,
     pub printer_marks_draft: printer_marks_ui::PrinterMarksDraft,
+    pub impose_draft: impose_ui::ImposeDraft,
     pub convert_colours_draft: convert_colours_ui::ConvertColoursDraft,
     pub hairlines_draft: hairlines_ui::HairlinesDraft,
     /// New bookmarks from text styles dialog state (#1693).

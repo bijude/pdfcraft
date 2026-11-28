@@ -412,6 +412,7 @@ pub static TOOL_GROUPS: &[ToolGroup] = &[
                 item("Convert colours", "palette", "prepress.convert_colors", Ready),
                 item("Set page boxes", "square-dashed-mouse-pointer", "page.boxes", Ready),
                 item("Add printer marks", "ruler", "prepress.marks", Ready),
+                item("Impose for press", "printer", "prepress.impose", Ready),
                 item("Fix hairlines", "minus", "prepress.hairlines", Ready),
             ],
         }],

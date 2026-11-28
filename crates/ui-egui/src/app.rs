@@ -480,6 +480,7 @@ impl PdfCraftApp {
             bookmark_clipboard: None,
             word_count_options: Default::default(),
             printer_marks_draft: Default::default(),
+            impose_draft: Default::default(),
             convert_colours_draft: Default::default(),
             hairlines_draft: Default::default(),
             text_style_draft: Default::default(),
