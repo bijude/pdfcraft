@@ -1,0 +1,58 @@
+name: Imposition Studio downloads
+
+# Builds the standalone Imposition Studio app for Windows and Mac. Start it from the
+# Actions tab ("Run workflow"); the finished apps are on the run's page under Artifacts.
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows
+          - os: macos-latest
+            name: mac-apple-silicon
+          - os: macos-13
+            name: mac-intel
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release -p imposition-studio
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir dist
+          cp target/release/imposition-studio.exe dist/
+          cp apps/imposition-studio/README.md dist/
+      - name: Package (Mac)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          APP="dist/Imposition Studio.app/Contents"
+          mkdir -p "$APP/MacOS"
+          cp target/release/imposition-studio "$APP/MacOS/imposition-studio"
+          cat > "$APP/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleName</key><string>Imposition Studio</string>
+            <key>CFBundleIdentifier</key><string>local.imposition-studio</string>
+            <key>CFBundleExecutable</key><string>imposition-studio</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict></plist>
+          PLIST
+          cp apps/imposition-studio/README.md dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: imposition-studio-${{ matrix.name }}
+          path: dist
