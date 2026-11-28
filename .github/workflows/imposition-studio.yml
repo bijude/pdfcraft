@@ -40,7 +40,8 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          APP="dist/Imposition Studio.app/Contents"
+          mkdir -p dist app
+          APP="app/Imposition Studio.app/Contents"
           mkdir -p "$APP/MacOS"
           cp target/release/imposition-studio "$APP/MacOS/imposition-studio"
           cat > "$APP/Info.plist" <<'PLIST'
@@ -54,6 +55,12 @@ jobs:
             <key>NSHighResolutionCapable</key><true/>
           </dict></plist>
           PLIST
+          chmod +x "$APP/MacOS/imposition-studio"
+          # Apple Silicon Macs refuse code with no signature at all; a local ("ad hoc") one is enough
+          # to open it after the first-run approval. The zip is made here because the artifact
+          # upload would drop the executable bit.
+          codesign --force --deep --sign - "app/Imposition Studio.app"
+          ditto -c -k --keepParent "app/Imposition Studio.app" "dist/Imposition-Studio-${{ matrix.name }}.zip"
           cp apps/imposition-studio/README.md dist/
 
       - uses: actions/upload-artifact@v4
