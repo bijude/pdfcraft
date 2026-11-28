@@ -8611,6 +8611,18 @@ evidence = ["crates/edit/src/tests.rs::printer_marks_are_drawn_outside_the_trim_
 notes = "Print production ▸ Add printer marks…: trim marks at the trim box's corners, dashed bleed marks at the bleed box, registration targets centred on each side, a C/M/Y/K + 75/50/25 % K colour bar and a page-information line (file name, page n of N, date), at 0.25/0.5/1 pt, outside the trim box as a removable page mark (Remove printer marks; adding again replaces), in registration colour (the /All Separation) except the process-ink colour bar; the page is widened by 36 pt a side when the marks would fall outside it, the trim box kept; all, current or a range of pages; tool doc_printer_marks and doc_remove_marks kind printer_marks. Still missing against Acrobat: the Japanese-style and Eastern-style mark variants, and the choice of marks per page box (always the trim box)."
 
 [[feature]]
+id = "print.impose-for-press"
+title = "Impose for press (booklet, grid, cut and stack, step and repeat)"
+area = "L"
+tier = "P2"
+milestone = "M11"
+status = "shipped"
+commands = ["prepress.impose"]
+tools = ["doc_impose"]
+evidence = ["crates/prepress/tests/it/main.rs::booklet_puts_the_last_page_beside_the_first", "crates/prepress/tests/it/main.rs::every_source_page_is_placed_exactly_once", "crates/engine/src/impose_tests.rs::a_booklet_has_two_sides_for_every_four_pages", "crates/automation/tests/it/impose_tool.rs::a_booklet_template_makes_two_sides_per_sheet"]
+notes = "Print production ▸ Impose for press…: lays the pages out on press sheets as a folded booklet, pages in order across the sheet, cut and stack, or one page repeated, with crop and fold marks, an automatic or fixed gap, bleed and creep; the sheets open as a new document and the open one is left alone; tool doc_impose takes the same template as JSON. Still missing: comments and form fields are not drawn, pages of mixed sizes are refused, no binding-side choice, and no saving or loading of templates in the dialog."
+
+[[feature]]
 id = "print.fix-hairlines"
 title = "Fix hairlines"
 area = "L"

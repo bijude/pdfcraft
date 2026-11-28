@@ -1,6 +1,6 @@
 use crate::order::{Sheet, saddle_stitch};
 
-/// Sectioning: split the job into sections of `per_section` pages (multiple of 4),
+/// Sections: split the job into sections of `per_section` pages (multiple of 4),
 /// saddle-stitch each section, then offset page numbers. Last section may be shorter.
 pub fn sectioned_saddle_stitch(pages: u32, per_section: u32) -> Result<Vec<Sheet>, String> {
     if per_section < 4 || !per_section.is_multiple_of(4) {

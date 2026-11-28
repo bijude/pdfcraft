@@ -24,7 +24,7 @@ pub enum Action {
     Rotate180,
 }
 
-/// Per-cell override, as in HP's Signature tab. `sheet` is 1-based; None = all sheets.
+/// Per-cell override: empty, a chosen source page or a half turn. `sheet` is 1-based; None = all sheets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Override {
     pub side: Side,
