@@ -490,6 +490,7 @@ impl PdfCraftApp {
             "watermark" => self.open_marks(ctx, MarkKind::Watermark, false),
             "background" => self.open_marks(ctx, MarkKind::Background, false),
             "printer-marks" => self.open_printer_marks(ctx),
+            "impose" => self.open_impose(ctx),
             "export-image" => export_ui::open(self, ctx, export_ui::ExportKind::Image),
             "word-count" => self.open_word_count(),
             "export-text" => export_ui::open(self, ctx, export_ui::ExportKind::Text),
