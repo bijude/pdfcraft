@@ -4751,6 +4751,7 @@ dependencies = [
  "pdfcraft-engine",
  "pdfcraft-prepress",
  "rfd",
+ "serde",
  "serde_json",
 ]
 

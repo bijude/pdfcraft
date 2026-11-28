@@ -1,0 +1,5 @@
+# This standalone app uses plain egui widgets, not PdfCraft's own widget framework, so the
+# repository-wide bans on egui's combo box and checkbox (which exist for PdfCraft's themes) do
+# not apply here. Everything else is still checked through the workspace lint levels.
+disallowed-types = []
+disallowed-methods = []

@@ -1,9 +1,25 @@
 //! The settings the window holds, in millimetres, and the press-sheet template they describe.
 
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 pub const LAYOUTS: [&str; 4] = ["saddle_stitch", "sequential", "cut_and_collate", "step_repeat"];
 pub const CROPS: [&str; 3] = ["none", "outside", "every_page"];
+
+/// Paper and press sheet sizes, wide side first (millimetres).
+pub const PAPERS: [(&str, f64, f64); 11] = [
+    ("A4 landscape", 297.0, 210.0),
+    ("A3 landscape", 420.0, 297.0),
+    ("A3+ landscape", 483.0, 329.0),
+    ("SRA4 landscape", 320.0, 225.0),
+    ("SRA3 landscape", 450.0, 320.0),
+    ("Letter landscape", 279.4, 215.9),
+    ("Tabloid landscape", 431.8, 279.4),
+    ("12 x 18 in", 457.2, 304.8),
+    ("13 x 19 in", 482.6, 330.2),
+    ("500 x 700 mm (B2)", 700.0, 500.0),
+    ("700 x 1000 mm (B1)", 1000.0, 700.0),
+];
 
 pub fn layout_name(id: &str) -> &'static str {
     match id {
@@ -22,16 +38,25 @@ pub fn crop_name(id: &str) -> &'static str {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// The name of the paper size these dimensions are, or "Custom".
+pub fn paper_name(w: f64, h: f64) -> &'static str {
+    PAPERS.iter().find(|(_, pw, ph)| (pw - w).abs() < 0.5 && (ph - h).abs() < 0.5).map_or("Custom", |p| p.0)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Draft {
     pub layout: String,
     pub sheet_w: f64,
     pub sheet_h: f64,
+    pub margin: f64,
     pub cols: u32,
     pub rows: u32,
     pub auto_gutter: bool,
     pub gutter: f64,
     pub crop: String,
+    pub crop_offset: f64,
+    pub crop_length: f64,
     pub fold: bool,
     pub creep: f64,
     pub bleed: f64,
@@ -44,11 +69,14 @@ impl Default for Draft {
             layout: "saddle_stitch".into(),
             sheet_w: 450.0,
             sheet_h: 320.0,
+            margin: 10.0,
             cols: 2,
             rows: 1,
             auto_gutter: true,
             gutter: 0.0,
             crop: "outside".into(),
+            crop_offset: 3.0,
+            crop_length: 5.0,
             fold: true,
             creep: 0.0,
             bleed: 0.0,
@@ -62,10 +90,10 @@ impl Draft {
         let booklet = self.layout == "saddle_stitch";
         json!({
             "version": 1,
-            "sheet": { "size": [self.sheet_w, self.sheet_h], "margin": 10 },
+            "sheet": { "size": [self.sheet_w, self.sheet_h], "margin": self.margin },
             "layout": { "kind": self.layout, "cols": self.cols, "rows": self.rows },
             "gutter": if self.auto_gutter { json!("auto") } else { json!(self.gutter) },
-            "marks": { "crop": self.crop, "offset": 3, "length": 5, "fold": booklet && self.fold },
+            "marks": { "crop": self.crop, "offset": self.crop_offset, "length": self.crop_length, "fold": booklet && self.fold },
             "bleed": { "size": self.bleed },
             "creep": { "per_sheet": if booklet { self.creep } else { 0.0 } },
         })
@@ -73,15 +101,47 @@ impl Draft {
     }
 }
 
+/// Ready-made starting points.
+pub fn presets() -> Vec<(&'static str, Draft)> {
+    let base = Draft::default();
+    let grid = |cols, rows, layout: &str| Draft { layout: layout.into(), cols, rows, fold: false, ..Draft::default() };
+    vec![
+        ("Booklet on a 450 x 320 mm sheet", base.clone()),
+        ("Booklet on A3 (A4 pages)", Draft { sheet_w: 420.0, sheet_h: 297.0, ..base.clone() }),
+        ("2 up, pages in order", grid(2, 1, "sequential")),
+        ("4 up, cut and stack", grid(2, 2, "cut_and_collate")),
+        ("Business cards (repeat the page)", Draft { layout: "step_repeat".into(), crop: "every_page".into(), fold: false, bleed: 3.0, ..base }),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn parse(d: &Draft) -> serde_json::Value {
+        serde_json::from_str(&d.template_json()).unwrap_or_default()
+    }
+
     #[test]
     fn creep_and_fold_marks_belong_to_booklets_only() {
-        let grid = Draft { layout: "sequential".into(), creep: 2.0, fold: true, ..Draft::default() };
-        let t: serde_json::Value = serde_json::from_str(&grid.template_json()).unwrap_or_default();
+        let t = parse(&Draft { layout: "sequential".into(), creep: 2.0, fold: true, ..Draft::default() });
         assert_eq!(t["creep"]["per_sheet"].as_f64(), Some(0.0));
         assert_eq!(t["marks"]["fold"], false);
+    }
+
+    #[test]
+    fn a_saved_preset_comes_back_the_same_and_older_files_still_load() {
+        let d = Draft { layout: "cut_and_collate".into(), cols: 3, bleed: 2.5, ..Draft::default() };
+        let back: Result<Draft, _> = serde_json::from_str(&serde_json::to_string(&d).unwrap_or_default());
+        assert_eq!(back.ok(), Some(d));
+        let partial: Result<Draft, _> = serde_json::from_str(r#"{"layout":"sequential"}"#);
+        assert_eq!(partial.map(|d| d.sheet_w).ok(), Some(Draft::default().sheet_w));
+    }
+
+    #[test]
+    fn every_ready_made_preset_makes_a_template_the_engine_accepts() {
+        for (name, d) in presets() {
+            assert!(pdfcraft_prepress::template::Template::from_json(&d.template_json()).is_ok(), "{name}");
+        }
     }
 }

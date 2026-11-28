@@ -3,12 +3,13 @@
 
 mod draft;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use draft::{CROPS, Draft, LAYOUTS};
+use draft::{CROPS, Draft, LAYOUTS, PAPERS};
 use egui::{ColorImage, TextureHandle, TextureOptions};
-use pdfcraft_engine::{Session, export};
+use pdfcraft_engine::{DocId, Session, export};
 
 /// A PDF that is open: where it came from and its bytes.
 struct Source {
@@ -17,28 +18,61 @@ struct Source {
     pages: usize,
 }
 
-/// The sheets made from the source with the current settings.
+/// The sheets made from the source with the current settings, kept open so each side can be drawn on demand.
 struct Sheets {
     bytes: Vec<u8>,
     count: usize,
+    session: Session,
+    id: DocId,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    Overview,
+    Single,
+}
+
+/// What is remembered between runs.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct Remembered {
+    draft: Draft,
+    inches: bool,
 }
 
 struct App {
     source: Option<Source>,
     draft: Draft,
+    inches: bool,
     sheets: Option<Sheets>,
     /// What went wrong, in words, shown in place of the preview.
     problem: Option<String>,
     /// The settings the sheets were last made with, so they are only remade when changed.
     made_with: Option<Draft>,
+    view: View,
     shown: usize,
-    texture: Option<(usize, TextureHandle)>,
+    /// 0 = fit the window; otherwise a multiple of the fitted size.
+    zoom: f32,
+    big: Option<(usize, TextureHandle)>,
+    thumbs: HashMap<usize, TextureHandle>,
     status: String,
 }
 
 impl App {
-    fn new() -> Self {
-        Self { source: None, draft: Draft::default(), sheets: None, problem: None, made_with: None, shown: 0, texture: None, status: String::new() }
+    fn new(saved: Remembered) -> Self {
+        Self {
+            source: None,
+            draft: saved.draft,
+            inches: saved.inches,
+            sheets: None,
+            problem: None,
+            made_with: None,
+            view: View::Overview,
+            shown: 0,
+            zoom: 0.0,
+            big: None,
+            thumbs: HashMap::new(),
+            status: String::new(),
+        }
     }
 
     fn open(&mut self) {
@@ -48,14 +82,15 @@ impl App {
 
     /// Opens the PDF at `path`.
     fn load(&mut self, path: PathBuf) {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         match std::fs::read(&path) {
             Ok(bytes) => {
                 let bytes = Arc::new(bytes);
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 match Session::new().page_count_of(&name, &bytes) {
                     Ok(pages) => {
                         self.source = Some(Source { path, bytes, pages });
                         self.made_with = None;
+                        self.problem = None;
                         self.status = format!("Opened {name}");
                     }
                     Err(e) => self.problem = Some(format!("{name} could not be opened: {e}")),
@@ -72,18 +107,23 @@ impl App {
             return;
         }
         self.made_with = Some(self.draft.clone());
-        self.texture = None;
+        self.big = None;
+        self.thumbs.clear();
         let name = source.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let mut session = Session::new();
-        let result = session.open(name.clone(), None, source.bytes.clone(), None).map_err(|e| e.to_string()).and_then(|id| {
-            let sheets = session.impose_pdf(id, &self.draft.template_json()).map_err(|e| e.to_string());
-            session.close(id);
+        let mut work = Session::new();
+        let made = work.open(name, None, source.bytes.clone(), None).map_err(|e| e.to_string()).and_then(|id| {
+            let sheets = work.impose_pdf(id, &self.draft.template_json()).map_err(|e| e.to_string());
+            work.close(id);
             sheets
         });
-        match result.and_then(|bytes| {
-            let count = Session::new().page_count_of("sheets.pdf", &Arc::new(bytes.clone())).map_err(|e| e.to_string())?;
-            Ok(Sheets { bytes, count })
-        }) {
+        let opened = made.and_then(|bytes| {
+            let shared = Arc::new(bytes.clone());
+            let count = Session::new().page_count_of("sheets.pdf", &shared).map_err(|e| e.to_string())?;
+            let mut session = Session::new();
+            let id = session.open("sheets.pdf", None, shared, None).map_err(|e| e.to_string())?;
+            Ok(Sheets { bytes, count, session, id })
+        });
+        match opened {
             Ok(sheets) => {
                 self.shown = self.shown.min(sheets.count.saturating_sub(1));
                 self.sheets = Some(sheets);
@@ -99,100 +139,184 @@ impl App {
     fn save(&mut self) {
         let (Some(source), Some(sheets)) = (&self.source, &self.sheets) else { return };
         let stem = source.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "document".into());
-        let Some(target) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(format!("{stem}-imposed.pdf")).save_file() else { return };
+        let Some(target) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(format!("{stem}-imposed.pdf")).save_file() else {
+            return;
+        };
         self.status = match std::fs::write(&target, &sheets.bytes) {
             Ok(()) => format!("Saved {}", target.display()),
             Err(e) => format!("Could not save: {e}"),
         };
     }
 
-    /// The picture of the sheet being looked at.
-    fn picture(&mut self, ctx: &egui::Context) -> Option<&TextureHandle> {
-        if self.texture.as_ref().is_none_or(|(n, _)| *n != self.shown) {
-            let sheets = self.sheets.as_ref()?;
-            let image = render(&sheets.bytes, self.shown).ok()?;
-            self.texture = Some((self.shown, ctx.load_texture("sheet", image, TextureOptions::LINEAR)));
-        }
-        self.texture.as_ref().map(|(_, t)| t)
+    fn save_preset(&mut self) {
+        let Some(target) = rfd::FileDialog::new().add_filter("Imposition preset", &["json"]).set_file_name("preset.json").save_file() else { return };
+        self.status = match serde_json::to_string_pretty(&self.draft)
+            .map_err(|e| e.to_string())
+            .and_then(|t| std::fs::write(&target, t).map_err(|e| e.to_string()))
+        {
+            Ok(()) => format!("Preset saved to {}", target.display()),
+            Err(e) => format!("Could not save the preset: {e}"),
+        };
     }
-}
 
-/// Draws one page of `bytes` as a picture.
-fn render(bytes: &[u8], page: usize) -> Result<ColorImage, String> {
-    let mut session = Session::new();
-    let id = session.open("sheets.pdf", None, Arc::new(bytes.to_vec()), None).map_err(|e| e.to_string())?;
-    let png = export::Exporter::new(session.get(id).ok_or("the sheets are gone")?).png(page, 110.0)?;
-    let image = craft_image_codecs::decode(&png).map_err(|e| e.to_string())?;
-    let (w, h) = (image.width() as usize, image.height() as usize);
-    let data = image.as_u8().ok_or("unexpected picture format")?;
-    Ok(match image.layout().channels() as usize {
-        4 => ColorImage::from_rgba_unmultiplied([w, h], data),
-        3 => ColorImage::from_rgb([w, h], data),
-        _ => ColorImage::from_gray([w, h], data),
-    })
-}
+    fn load_preset(&mut self) {
+        let Some(path) = rfd::FileDialog::new().add_filter("Imposition preset", &["json"]).pick_file() else { return };
+        match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<Draft>(&t).map_err(|e| e.to_string())) {
+            Ok(d) => {
+                self.draft = d;
+                self.status = format!("Preset loaded from {}", path.display());
+            }
+            Err(e) => self.status = format!("That file is not a preset: {e}"),
+        }
+    }
 
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.refresh();
+    /// Draws side `n` of the sheets at `dpi`.
+    fn draw(&mut self, ctx: &egui::Context, n: usize, dpi: f64, name: &str) -> Option<TextureHandle> {
+        let sheets = self.sheets.as_mut()?;
+        let png = export::Exporter::new(sheets.session.get(sheets.id)?).png(n, dpi).ok()?;
+        let image = craft_image_codecs::decode(&png).ok()?;
+        let (w, h) = (image.width() as usize, image.height() as usize);
+        let data = image.as_u8()?;
+        let picture = match image.layout().channels() as usize {
+            4 => ColorImage::from_rgba_unmultiplied([w, h], data),
+            3 => ColorImage::from_rgb([w, h], data),
+            _ => ColorImage::from_gray([w, h], data),
+        };
+        Some(ctx.load_texture(name, picture, TextureOptions::LINEAR))
+    }
+
+    fn preview(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        egui::Panel::left("settings").resizable(false).default_size(300.0).show(ui, |ui| {
-            ui.heading("Imposition Studio");
-            if ui.button("Open PDF…").clicked() {
-                self.open();
-            }
-            match &self.source {
-                Some(s) => ui.label(format!("{} — {} pages", s.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), s.pages)),
-                None => ui.label("No file open"),
-            };
+        if let Some(problem) = &self.problem {
+            ui.colored_label(ui.visuals().error_fg_color, problem);
+            return;
+        }
+        let Some(count) = self.sheets.as_ref().map(|s| s.count) else {
+            ui.add_space(40.0);
+            ui.heading("Drop a PDF here, or press Open PDF…");
+            ui.label("It is laid out on press sheets as soon as it is open.");
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.view, View::Overview, "All sheets");
+            ui.selectable_value(&mut self.view, View::Single, "One sheet");
             ui.separator();
-            settings(ui, &mut self.draft);
-            ui.separator();
-            let can_save = self.sheets.is_some();
-            if ui.add_enabled(can_save, egui::Button::new("Save imposed PDF…")).clicked() {
-                self.save();
-            }
-            ui.label(&self.status);
-        });
-        egui::CentralPanel::default().show(ui, |ui| {
-            if let Some(problem) = &self.problem {
-                ui.colored_label(ui.visuals().error_fg_color, problem);
-                return;
-            }
-            let Some(count) = self.sheets.as_ref().map(|s| s.count) else {
-                ui.label("Open a PDF to see it laid out on press sheets.");
-                return;
-            };
-            ui.horizontal(|ui| {
+            if self.view == View::Single {
                 if ui.add_enabled(self.shown > 0, egui::Button::new("Previous")).clicked() {
                     self.shown -= 1;
                 }
-                ui.label(format!("Sheet side {} of {}", self.shown + 1, count));
+                ui.label(format!("{} of {}", self.shown + 1, count));
                 if ui.add_enabled(self.shown + 1 < count, egui::Button::new("Next")).clicked() {
                     self.shown += 1;
                 }
-            });
-            if let Some(texture) = self.picture(&ctx) {
-                let size = texture.size_vec2();
-                let room = ui.available_size();
-                let scale = (room.x / size.x).min(room.y / size.y).min(1.0).max(0.05);
-                ui.centered_and_justified(|ui| ui.image((texture.id(), size * scale)));
+                ui.separator();
+                if ui.button("Fit").clicked() {
+                    self.zoom = 0.0;
+                }
+                let mut z = if self.zoom == 0.0 { 1.0 } else { self.zoom };
+                if ui.add(egui::Slider::new(&mut z, 0.5..=4.0).text("zoom")).changed() {
+                    self.zoom = z;
+                }
+            } else {
+                ui.label(format!("{count} sheet sides"));
             }
         });
+        ui.separator();
+        match self.view {
+            View::Single => {
+                if self.big.as_ref().is_none_or(|(n, _)| *n != self.shown) {
+                    self.big = self.draw(&ctx, self.shown, 150.0, "sheet").map(|t| (self.shown, t));
+                }
+                let Some((_, texture)) = &self.big else { return };
+                let (id, size) = (texture.id(), texture.size_vec2());
+                let room = ui.available_size();
+                let fit = (room.x / size.x).min(room.y / size.y).clamp(0.02, 1.0);
+                let scale = if self.zoom == 0.0 { fit } else { fit * self.zoom };
+                egui::ScrollArea::both().show(ui, |ui| ui.image((id, size * scale)));
+            }
+            View::Overview => {
+                // A few pictures a frame, so the window stays responsive with many sheets.
+                for n in (0..count).filter(|n| !self.thumbs.contains_key(n)).take(2).collect::<Vec<_>>() {
+                    if let Some(t) = self.draw(&ctx, n, 40.0, &format!("thumb{n}")) {
+                        self.thumbs.insert(n, t);
+                    }
+                    ctx.request_repaint();
+                }
+                let mut open = None;
+                let per_row = ((ui.available_width() / 280.0).floor() as usize).max(1);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for row in (0..count).collect::<Vec<_>>().chunks(per_row) {
+                        ui.horizontal_top(|ui| {
+                            for &n in row {
+                                ui.vertical(|ui| {
+                                    match self.thumbs.get(&n) {
+                                        Some(t) => {
+                                            let s = t.size_vec2();
+                                            let scale = (260.0 / s.x).min(1.0);
+                                            if ui.add(egui::Button::image((t.id(), s * scale))).clicked() {
+                                                open = Some(n);
+                                            }
+                                        }
+                                        None => {
+                                            ui.spinner();
+                                        }
+                                    }
+                                    ui.label(if n % 2 == 0 { format!("{} · front", n / 2 + 1) } else { format!("{} · back", n / 2 + 1) });
+                                });
+                            }
+                        });
+                        ui.add_space(8.0);
+                    }
+                });
+                if let Some(n) = open {
+                    self.shown = n;
+                    self.view = View::Single;
+                }
+            }
+        }
     }
 }
 
-fn settings(ui: &mut egui::Ui, d: &mut Draft) {
+/// A length stored in millimetres, shown in the chosen unit.
+fn length(ui: &mut egui::Ui, label: &str, mm: &mut f64, inches: bool, range_mm: std::ops::RangeInclusive<f64>) {
+    let k = if inches { 1.0 / 25.4 } else { 1.0 };
+    let mut shown = *mm * k;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        let unit = if inches { " in" } else { " mm" };
+        let speed = if inches { 0.01 } else { 0.5 };
+        if ui
+            .add(egui::DragValue::new(&mut shown).range(range_mm.start() * k..=range_mm.end() * k).speed(speed).max_decimals(3).suffix(unit))
+            .changed()
+        {
+            *mm = shown / k;
+        }
+    });
+}
+
+fn settings(ui: &mut egui::Ui, d: &mut Draft, inches: bool) {
     egui::ComboBox::from_label("Layout").selected_text(draft::layout_name(&d.layout)).show_ui(ui, |ui| {
         for l in LAYOUTS {
             ui.selectable_value(&mut d.layout, l.to_string(), draft::layout_name(l));
         }
     });
-    ui.horizontal(|ui| {
-        ui.label("Sheet (mm)");
-        ui.add(egui::DragValue::new(&mut d.sheet_w).range(20.0..=5000.0).suffix(" w"));
-        ui.add(egui::DragValue::new(&mut d.sheet_h).range(20.0..=5000.0).suffix(" h"));
+    ui.add_space(4.0);
+    ui.strong("Sheet");
+    egui::ComboBox::from_label("Paper").selected_text(draft::paper_name(d.sheet_w, d.sheet_h)).show_ui(ui, |ui| {
+        for (name, w, h) in PAPERS {
+            if ui.selectable_label(draft::paper_name(d.sheet_w, d.sheet_h) == name, name).clicked() {
+                d.sheet_w = w;
+                d.sheet_h = h;
+            }
+        }
     });
+    length(ui, "Width", &mut d.sheet_w, inches, 20.0..=5000.0);
+    length(ui, "Height", &mut d.sheet_h, inches, 20.0..=5000.0);
+    length(ui, "Margin", &mut d.margin, inches, 0.0..=200.0);
+    if ui.button("Turn the sheet sideways").clicked() {
+        std::mem::swap(&mut d.sheet_w, &mut d.sheet_h);
+    }
+    ui.add_space(4.0);
     let grid = d.layout == "sequential" || d.layout == "cut_and_collate";
     ui.add_enabled_ui(grid, |ui| {
         ui.horizontal(|ui| {
@@ -201,43 +325,106 @@ fn settings(ui: &mut egui::Ui, d: &mut Draft) {
             ui.add(egui::DragValue::new(&mut d.rows).range(1..=20));
         });
     });
+    ui.strong("Spacing");
     ui.checkbox(&mut d.auto_gutter, "Work out the gap between pages");
-    ui.add_enabled_ui(!d.auto_gutter, |ui| {
-        ui.horizontal(|ui| {
-            ui.label("Gap (mm)");
-            ui.add(egui::DragValue::new(&mut d.gutter).range(0.0..=200.0));
-        });
-    });
-    ui.horizontal(|ui| {
-        ui.label("Bleed (mm)");
-        ui.add(egui::DragValue::new(&mut d.bleed).range(0.0..=50.0).speed(0.1));
-    });
+    ui.add_enabled_ui(!d.auto_gutter, |ui| length(ui, "Gap", &mut d.gutter, inches, 0.0..=200.0));
+    length(ui, "Bleed", &mut d.bleed, inches, 0.0..=50.0);
+    ui.add_space(4.0);
+    ui.strong("Marks");
     egui::ComboBox::from_label("Crop marks").selected_text(draft::crop_name(&d.crop)).show_ui(ui, |ui| {
         for c in CROPS {
             ui.selectable_value(&mut d.crop, c.to_string(), draft::crop_name(c));
         }
     });
+    ui.add_enabled_ui(d.crop != "none", |ui| {
+        length(ui, "Mark offset", &mut d.crop_offset, inches, 0.0..=30.0);
+        length(ui, "Mark length", &mut d.crop_length, inches, 1.0..=30.0);
+    });
     let booklet = d.layout == "saddle_stitch";
     ui.add_enabled_ui(booklet, |ui| {
         ui.checkbox(&mut d.fold, "Fold marks");
-        ui.horizontal(|ui| {
-            ui.label("Creep per sheet (mm)");
-            ui.add(egui::DragValue::new(&mut d.creep).range(0.0..=10.0).speed(0.05));
-        });
+        length(ui, "Creep per sheet", &mut d.creep, inches, 0.0..=10.0);
     });
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let dropped = ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|p| !p.as_os_str().is_empty()));
+        if let Some(path) = dropped {
+            self.load(path);
+        }
+        self.refresh();
+        egui::Panel::left("settings").resizable(false).default_size(310.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.heading("Imposition Studio");
+                ui.horizontal(|ui| {
+                    if ui.button("Open PDF…").clicked() {
+                        self.open();
+                    }
+                    let can_save = self.sheets.is_some();
+                    if ui.add_enabled(can_save, egui::Button::new("Save imposed PDF…")).clicked() {
+                        self.save();
+                    }
+                });
+                match &self.source {
+                    Some(s) => {
+                        ui.label(format!("{} — {} pages", s.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), s.pages))
+                    }
+                    None => ui.label("No file open"),
+                };
+                ui.label(&self.status);
+                ui.separator();
+                ui.strong("Presets");
+                egui::ComboBox::from_label("Start from").selected_text("Choose…").show_ui(ui, |ui| {
+                    for (name, d) in draft::presets() {
+                        if ui.selectable_label(false, name).clicked() {
+                            self.draft = d;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Save preset…").clicked() {
+                        self.save_preset();
+                    }
+                    if ui.button("Load preset…").clicked() {
+                        self.load_preset();
+                    }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Units");
+                    ui.selectable_value(&mut self.inches, false, "mm");
+                    ui.selectable_value(&mut self.inches, true, "inches");
+                });
+                settings(ui, &mut self.draft, self.inches);
+            });
+        });
+        egui::CentralPanel::default().show(ui, |ui| self.preview(ui));
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if let Ok(text) = serde_json::to_string(&Remembered { draft: self.draft.clone(), inches: self.inches }) {
+            storage.set_string("settings", text);
+        }
+    }
 }
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1200.0, 800.0]).with_title("Imposition Studio"),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 820.0]).with_title("Imposition Studio"),
         ..Default::default()
     };
-    eframe::run_native("Imposition Studio", options, Box::new(|_| {
-        let mut app = App::new();
-        // A file given on the command line (or "Open with") is opened at once.
-        if let Some(path) = std::env::args_os().nth(1) {
-            app.load(PathBuf::from(path));
-        }
-        Ok(Box::new(app))
-    }))
+    eframe::run_native(
+        "Imposition Studio",
+        options,
+        Box::new(|cc| {
+            let saved = cc.storage.and_then(|s| s.get_string("settings")).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+            let mut app = App::new(saved);
+            // A file given on the command line (or "Open with") is opened at once.
+            if let Some(path) = std::env::args_os().nth(1) {
+                app.load(PathBuf::from(path));
+            }
+            Ok(Box::new(app))
+        }),
+    )
 }
