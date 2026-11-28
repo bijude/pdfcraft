@@ -1,0 +1,11 @@
+[package]
+name = "pdfcraft-prepress"
+description = "Prepress: imposition page order and sheet geometry (saddle stitch, sequential, cut and collate, step and repeat), marks, gutters, creep and JSON templates"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
