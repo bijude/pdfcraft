@@ -82,6 +82,8 @@ pub struct Template {
     pub align: (f64, f64),
     /// Turn every page half way round.
     pub turn_all: bool,
+    /// Every page turned clockwise by this many degrees: 0, 90, 180 or 270.
+    pub rotate: u32,
     pub mixed: Mixed,
     /// Draw the pages' comments and form fields on the sheets (true) or leave them out.
     pub keep_annotations: bool,
@@ -213,6 +215,11 @@ impl Template {
                 Some([h, v]) => (h.num().ok_or("layout.align")?.clamp(0.0, 1.0), v.num().ok_or("layout.align")?.clamp(0.0, 1.0)),
                 Some(_) => return Err("layout.align must be [across, down]".into()),
                 None => (0.5, 0.5),
+            },
+            rotate: match layout.get("rotate").and_then(J::num) {
+                None => 0,
+                Some(r) if [0.0, 90.0, 180.0, 270.0].contains(&r) => r as u32,
+                Some(_) => return Err("layout.rotate must be 0, 90, 180 or 270".into()),
             },
             turn_all: layout.get("turn_all").and_then(J::bool).unwrap_or(false),
             keep_annotations: match layout.get("annotations").and_then(J::str) {

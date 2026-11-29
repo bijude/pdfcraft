@@ -142,8 +142,8 @@ pub struct Draft {
     /// Where the block of pages sits on the sheet, each 0, 1 or 2: left/middle/right and top/middle/bottom.
     pub align_h: u8,
     pub align_v: u8,
-    /// Turn every page upside down.
-    pub turn_all: bool,
+    /// Turn every page clockwise by 0, 90, 180 or 270 degrees.
+    pub rotate: u32,
     /// When pages differ in size: "refuse", "centre" or "scale" (shrink to fit).
     pub mixed_sizes: String,
     /// Draw the pages' comments and form fields on the sheets.
@@ -179,7 +179,7 @@ impl Default for Draft {
             bleed: 0.0,
             align_h: 1,
             align_v: 1,
-            turn_all: false,
+            rotate: 0,
             mixed_sizes: "scale".into(),
             keep_annotations: true,
             edits: Vec::new(),
@@ -229,10 +229,11 @@ impl Draft {
     /// The prepress template (JSON, millimetres) these settings describe.
     pub fn template_json(&self) -> String {
         let booklet = self.layout == "saddle_stitch";
+        let rotate = [0, 90, 180, 270].into_iter().find(|r| *r == self.rotate).unwrap_or(0);
         json!({
             "version": 1,
             "sheet": { "size": [self.sheet_w, self.sheet_h], "margin": self.margin },
-            "layout": { "kind": self.layout, "cols": self.cols, "rows": self.rows, "align": [f64::from(self.align_h.min(2)) / 2.0, f64::from(self.align_v.min(2)) / 2.0], "turn_all": self.turn_all, "mixed_sizes": self.mixed_sizes, "annotations": if self.keep_annotations { "keep" } else { "discard" }, "section_pages": if booklet && self.section_pages >= 4 { json!(self.section_pages / 4 * 4) } else { serde_json::Value::Null } },
+            "layout": { "kind": self.layout, "cols": self.cols, "rows": self.rows, "align": [f64::from(self.align_h.min(2)) / 2.0, f64::from(self.align_v.min(2)) / 2.0], "rotate": rotate, "mixed_sizes": self.mixed_sizes, "annotations": if self.keep_annotations { "keep" } else { "discard" }, "section_pages": if booklet && self.section_pages >= 4 { json!(self.section_pages / 4 * 4) } else { serde_json::Value::Null } },
             "gutter": if self.auto_gutter { json!("auto") } else { json!(self.gutter) },
             "elements": self.stuck.iter().filter(|s| !s.text.is_empty()).map(|s| json!({
                 "text": s.text,
@@ -333,9 +334,9 @@ mod tests {
 
     #[test]
     fn where_the_block_sits_reaches_the_template() {
-        let d = Draft { layout: "sequential".into(), align_h: 0, align_v: 2, turn_all: true, ..Draft::default() };
-        let t = pdfcraft_prepress::template::Template::from_json(&d.template_json()).map(|t| (t.align, t.turn_all));
-        assert_eq!(t, Ok(((0.0, 1.0), true)));
+        let d = Draft { layout: "sequential".into(), align_h: 0, align_v: 2, rotate: 180, ..Draft::default() };
+        let t = pdfcraft_prepress::template::Template::from_json(&d.template_json()).map(|t| (t.align, t.rotate));
+        assert_eq!(t, Ok(((0.0, 1.0), 180)));
     }
 
     #[test]

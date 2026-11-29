@@ -373,7 +373,12 @@ impl App {
         if d.layout == "saddle_stitch" {
             look::caption(ui, "A booklet is always centred on the fold.");
         }
-        ui.checkbox(&mut d.turn_all, "Turn every page upside down");
+        ui.horizontal(|ui| {
+            ui.label("Turn every page");
+            for (deg, name) in [(0u32, "No"), (90, "Right"), (180, "Upside down"), (270, "Left")] {
+                ui.selectable_value(&mut d.rotate, deg, name);
+            }
+        });
         ui.add_space(6.0);
         ui.checkbox(&mut d.auto_gutter, "Work out the gap between pages");
         ui.add_enabled_ui(!d.auto_gutter, |ui| {

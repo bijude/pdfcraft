@@ -222,7 +222,9 @@ struct Job<'a> {
     cols: u32,
     rows: u32,
     cell_mm: (f64, f64),
+    /// Whether pages sit on their side, and whether they are also turned half way round (together: clockwise quarter).
     rotated: bool,
+    spin: bool,
     gutter: (f64, f64),
     /// How many sheets the job has.
     sheets: u32,
@@ -254,7 +256,7 @@ fn side_content(job: &Job<'_>, side: &SideSpec, side_flip: &[bool]) -> (String, 
         let idx = (*pg as usize).saturating_sub(1);
         let Some(inv) = job.to_display.get(idx) else { continue };
         used.insert(idx);
-        let [a, b, cc, d, e, f] = cell_matrix(*r, job.rotated, *flip != t.turn_all);
+        let [a, b, cc, d, e, f] = cell_matrix(*r, job.rotated, (*flip != t.turn_all) != job.spin);
         let [ua, ub, uc, ud, ue, uf] = inv.0;
         // A page smaller than its cell sits in the middle of it, shrunk to fit when asked.
         let (pw, ph) = job.sizes.get(idx).copied().unwrap_or(job.frame);
@@ -357,13 +359,16 @@ pub fn impose(src: &Document, t: &Template) -> Result<Vec<u8>, PrepressError> {
     let (pw, ph) = (pw_pt / PT, ph_pt / PT);
     let count = u32::try_from(pages.len()).map_err(|_| PrepressError::Invalid("too many pages".into()))?;
     let gutter = t.gaps();
-    let (mut cols, mut rows, mut rotated) = (t.cols, t.rows, false);
+    let turn = t.rotate;
+    // Pages that are turned on their side take up a cell the other way round.
+    let (fit_w, fit_h) = if turn % 180 == 90 { (ph, pw) } else { (pw, ph) };
+    let (mut cols, mut rows, mut fit_turned) = (t.cols, t.rows, false);
     if t.kind == Kind::StepRepeat {
-        let fit = best_fit((t.sheet_w - 2.0 * t.margin, t.sheet_h - 2.0 * t.margin), (pw, ph), gutter);
+        let fit = best_fit((t.sheet_w - 2.0 * t.margin, t.sheet_h - 2.0 * t.margin), (fit_w, fit_h), gutter);
         if fit.count() == 0 {
             return invalid("the page does not fit on the sheet inside the margins");
         }
-        (cols, rows, rotated) = (fit.cols, fit.rows, fit.rotation == Rotation::Quarter);
+        (cols, rows, fit_turned) = (fit.cols, fit.rows, fit.rotation == Rotation::Quarter);
     }
     let mut sides = base_sides(t.kind, count, cols * rows, t.section)?;
     if t.kind == Kind::SaddleStitch {
@@ -379,7 +384,21 @@ pub fn impose(src: &Document, t: &Template) -> Result<Vec<u8>, PrepressError> {
         forms.push(page_form(&mut doc, p, i + 1, t.keep_annotations)?);
     }
     let to_display: Vec<Matrix> = pages.iter().map(|p| Matrix(p.view_matrix(src)).invert().unwrap_or_default()).collect();
+    // Clockwise degrees in all: the chosen turn, plus a quarter counter-clockwise if the fit laid pages on their side.
+    let total = (turn + if fit_turned { 270 } else { 0 }) % 360;
+    let (rotated, spin) = (total % 180 == 90, total == 90 || total == 180);
     let cell_mm = if rotated { (ph, pw) } else { (pw, ph) };
+    let (block_w, block_h) = (
+        f64::from(cols) * cell_mm.0 + f64::from(cols.saturating_sub(1)) * gutter.0,
+        f64::from(rows) * cell_mm.1 + f64::from(rows.saturating_sub(1)) * gutter.1,
+    );
+    if block_w > t.sheet_w - 2.0 * t.margin + 0.01 || block_h > t.sheet_h - 2.0 * t.margin + 0.01 {
+        return invalid(format!(
+            "the pages do not fit on the sheet: they need {block_w:.0} x {block_h:.0} mm inside the margins, and the sheet has {:.0} x {:.0} mm",
+            t.sheet_w - 2.0 * t.margin,
+            t.sheet_h - 2.0 * t.margin
+        ));
+    }
     let sheets = sides.iter().map(|s| s.sheet + 1).max().unwrap_or(0);
     let font = if t.elements.is_empty() {
         None
@@ -391,7 +410,8 @@ pub fn impose(src: &Document, t: &Template) -> Result<Vec<u8>, PrepressError> {
         f.set(b"Encoding".to_vec(), Object::name("WinAnsiEncoding"));
         Some(doc.add(Object::Dict(f)))
     };
-    let job = Job { t, cols, rows, cell_mm, rotated, gutter, sheets, forms: &forms, to_display: &to_display, sizes: &sizes, frame: (pw_pt, ph_pt) };
+    let job =
+        Job { t, cols, rows, cell_mm, rotated, spin, gutter, sheets, forms: &forms, to_display: &to_display, sizes: &sizes, frame: (pw_pt, ph_pt) };
 
     let pages_root = doc.add(Object::Null);
     let mut kids = Vec::new();

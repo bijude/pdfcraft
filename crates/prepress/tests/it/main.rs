@@ -182,12 +182,29 @@ fn comments_and_form_fields_are_drawn_on_the_sheet_only_when_kept() {
 }
 
 #[test]
+fn turning_every_page_a_quarter_makes_cells_taller_than_wide_and_a_turn_asked_twice_is_a_half() {
+    let src = Document::open(Arc::new(source(2))).expect("source opens");
+    let json = |r: u32| format!(r#"{{"version":1,"sheet":{{"size":[450,320]}},"layout":{{"kind":"sequential","cols":2,"rows":1,"rotate":{r}}}}}"#);
+    // Two A4 pages side by side fit 450 mm wide; on their side (297 mm each) they no longer do.
+    assert!(impose(&src, &template(&json(0))).is_ok());
+    assert!(impose(&src, &template(&json(180))).is_ok());
+    let err = impose(&src, &template(&json(90))).expect_err("two pages on their side are too wide for the sheet");
+    assert!(err.to_string().contains("do not fit"), "{err}");
+    assert!(Template::from_json(&json(45)).is_err());
+}
+
+#[test]
 fn the_gap_down_is_kept_apart_from_the_gap_across() {
-    let t = template(
-        r#"{"version":1,"sheet":{"size":[300,300],"margin":0},"layout":{"kind":"sequential","cols":2,"rows":2},"gutter":0,"gutter_down":40}"#,
-    );
+    // Two rows of A4 are 594 mm tall; a 40 mm gap between them still fits 640 mm, a 50 mm one does not,
+    // while the same 50 mm between columns would be no concern for the height.
+    let t = |down: u32| {
+        template(&format!(
+            r#"{{"version":1,"sheet":{{"size":[430,640],"margin":0}},"layout":{{"kind":"sequential","cols":2,"rows":2}},"gutter":0,"gutter_down":{down}}}"#
+        ))
+    };
     let src = Document::open(Arc::new(source(4))).expect("source opens");
-    assert!(impose(&src, &t).is_ok());
+    assert!(impose(&src, &t(40)).is_ok());
+    assert!(impose(&src, &t(50)).is_err());
     assert!(Template::from_json(r#"{"version":1,"sheet":{"size":[300,300]},"layout":{"kind":"sequential"},"gutter_down":-1}"#).is_err());
 }
 
