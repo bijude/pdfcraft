@@ -11,6 +11,6 @@ pub mod placement;
 pub mod template;
 
 pub use geometry::{CropStyle, GutterInput, auto_gutter};
-pub use impose::{PrepressError, cell_rects, impose, largest_page_mm};
+pub use impose::{PdfxStatus, PrepressError, cell_rects, impose, largest_page_mm, pdfx_status};
 pub use layout::{Fit, Rotation, best_fit, creep_shift, sectioned_saddle_stitch};
 pub use order::{Cell, Sheet, cut_and_collate, saddle_stitch, sequential};

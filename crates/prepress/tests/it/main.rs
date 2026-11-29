@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use pdfcraft_cos::{DecodeBudget, Document};
-use pdfcraft_prepress::{impose, template::Template};
+use pdfcraft_prepress::{impose, pdfx_status, template::Template};
 
 /// An A4 source whose page `i` draws the text `i`, written by hand with correct offsets.
 fn source(pages: usize) -> Vec<u8> {
@@ -191,6 +191,45 @@ fn turning_every_page_a_quarter_makes_cells_taller_than_wide_and_a_turn_asked_tw
     let err = impose(&src, &template(&json(90))).expect_err("two pages on their side are too wide for the sheet");
     assert!(err.to_string().contains("do not fit"), "{err}");
     assert!(Template::from_json(&json(45)).is_err());
+}
+
+/// One page that declares PDF/X and carries an output intent.
+fn print_ready_source() -> Vec<u8> {
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    let mut obj = |out: &mut Vec<u8>, body: &str| {
+        offsets.push(out.len());
+        out.extend(format!("{} 0 obj\n{body}\nendobj\n", offsets.len()).bytes());
+    };
+    obj(&mut out, "<< /Type /Catalog /Pages 2 0 R /OutputIntents [4 0 R] >>");
+    obj(&mut out, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    obj(&mut out, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << >> >>");
+    obj(&mut out, "<< /Type /OutputIntent /S /GTS_PDFX /OutputConditionIdentifier (FOGRA39) >>");
+    obj(&mut out, "<< /GTS_PDFXVersion (PDF/X-1a:2001) >>");
+    let xref = out.len();
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).bytes());
+    for o in &offsets {
+        out.extend(format!("{o:010} 00000 n \n").bytes());
+    }
+    out.extend(format!("trailer\n<< /Size {} /Root 1 0 R /Info 5 0 R >>\nstartxref\n{xref}\n%%EOF\n", offsets.len() + 1).bytes());
+    out
+}
+
+#[test]
+fn the_print_standard_a_file_declares_is_read_and_its_output_intent_survives_imposing() {
+    let bytes = print_ready_source();
+    let status = pdfx_status(Arc::new(bytes.clone()));
+    assert_eq!(status.version.as_deref(), Some("PDF/X-1a:2001"));
+    assert_eq!(status.output_condition.as_deref(), Some("FOGRA39"));
+    assert_eq!(pdfx_status(Arc::new(source(1))), pdfcraft_prepress::PdfxStatus::default());
+
+    let src = Document::open(Arc::new(bytes)).expect("source opens");
+    let out = Document::open(Arc::new(
+        impose(&src, &template(r#"{"version":1,"sheet":{"size":[450,320]},"layout":{"kind":"saddle_stitch"}}"#)).expect("imposes"),
+    ))
+    .expect("output opens");
+    let root = out.trailer().get(b"Root").and_then(|r| out.resolve(r).as_dict().cloned()).expect("catalog");
+    assert!(root.contains(b"OutputIntents"), "the colour condition travels with the sheets");
 }
 
 #[test]

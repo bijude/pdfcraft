@@ -443,6 +443,33 @@ pub fn impose(src: &Document, t: &Template) -> Result<Vec<u8>, PrepressError> {
     finish(src, doc, pages_root, kids)
 }
 
+/// The source's catalog dictionary.
+fn src_root(src: &Document) -> Option<Dict> {
+    src.trailer().get(b"Root").and_then(|r| src.resolve(r).as_dict().cloned())
+}
+
+/// What a source says about print standards: the PDF/X version it declares and its output condition.
+/// This reads what the file claims; it does not check that the file follows the standard.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PdfxStatus {
+    pub version: Option<String>,
+    pub output_condition: Option<String>,
+}
+
+pub fn pdfx_status(bytes: std::sync::Arc<Vec<u8>>) -> PdfxStatus {
+    let Ok(src) = Document::open(bytes) else { return PdfxStatus::default() };
+    let text = |d: &Dict, key: &[u8]| d.get(key).map(|v| src.resolve(v)).and_then(|v| v.as_string().map(|s| s.to_text())).filter(|s| !s.is_empty());
+    let version = src.trailer().get(b"Info").map(|i| src.resolve(i)).and_then(|i| i.as_dict().and_then(|d| text(d, b"GTS_PDFXVersion")));
+    let output_condition =
+        src_root(&src).and_then(|root| root.get(b"OutputIntents").map(|o| src.resolve(o)).and_then(|o| o.as_array().cloned())).and_then(|list| {
+            list.iter().find_map(|i| {
+                let d = src.resolve(i).as_dict().cloned()?;
+                text(&d, b"OutputConditionIdentifier")
+            })
+        });
+    PdfxStatus { version, output_condition }
+}
+
 /// Page tree, catalog (keeping the layer configuration), and the written file.
 fn finish(src: &Document, mut doc: Document, pages_root: ObjRef, kids: Vec<Object>) -> Result<Vec<u8>, PrepressError> {
     let mut tree = Dict::new();
@@ -453,9 +480,12 @@ fn finish(src: &Document, mut doc: Document, pages_root: ObjRef, kids: Vec<Objec
     let mut cat = Dict::new();
     cat.set(b"Type".to_vec(), Object::name("Catalog"));
     cat.set(b"Pages".to_vec(), Object::Ref(pages_root));
-    let layers = src.trailer().get(b"Root").and_then(|r| src.resolve(r).as_dict().and_then(|root| root.get(b"OCProperties").cloned()));
+    let layers = src_root(src).and_then(|root| root.get(b"OCProperties").cloned());
     if let Some(layers) = layers {
         cat.set(b"OCProperties".to_vec(), layers);
+    }
+    if let Some(intents) = src_root(src).and_then(|root| root.get(b"OutputIntents").cloned()) {
+        cat.set(b"OutputIntents".to_vec(), intents);
     }
     let root = doc.add(Object::Dict(cat));
     doc.trailer_mut().set(b"Root".to_vec(), Object::Ref(root));

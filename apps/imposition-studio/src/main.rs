@@ -20,6 +20,8 @@ struct Source {
     pages: usize,
     /// The largest page, in millimetres.
     page_mm: (f64, f64),
+    /// The print standard the file says it follows.
+    pdfx: pdfcraft_prepress::PdfxStatus,
 }
 
 /// The sheets made from the source with the current settings, kept open so each side can be drawn on demand.
@@ -129,7 +131,8 @@ impl App {
                 match Session::new().page_count_of(&name, &bytes) {
                     Ok(pages) => {
                         let page_mm = pdfcraft_prepress::largest_page_mm(bytes.clone()).unwrap_or((210.0, 297.0));
-                        self.source = Some(Source { path, bytes, pages, page_mm });
+                        let pdfx = pdfcraft_prepress::pdfx_status(bytes.clone());
+                        self.source = Some(Source { path, bytes, pages, page_mm, pdfx });
                         self.made_with = None;
                         self.problem = None;
                         self.starting = false;
@@ -551,6 +554,22 @@ impl App {
         look::heading(ui, "Output");
         if look::primary(ui, self.sheets.is_some(), "Export imposed PDF…").clicked() {
             self.save();
+        }
+        if let Some(source) = &self.source {
+            ui.add_space(8.0);
+            look::caption(ui, "Print standard declared by the file");
+            match (&source.pdfx.version, &source.pdfx.output_condition) {
+                (None, None) => {
+                    ui.label("None declared");
+                }
+                (v, c) => {
+                    ui.label(v.as_deref().unwrap_or("No PDF/X version"));
+                    if let Some(c) = c {
+                        ui.label(format!("Output condition: {c}"));
+                    }
+                    look::caption(ui, "The sheets keep the output condition. They are not checked against the standard again.");
+                }
+            }
         }
         ui.add_space(8.0);
         look::caption(ui, "Start from a ready-made setup");
@@ -985,7 +1004,8 @@ mod tests {
 
     fn app_with(pages: usize) -> App {
         let mut app = App::new(Remembered::default());
-        app.source = Some(Source { path: PathBuf::from("test.pdf"), bytes: Arc::new(pdf(pages)), pages, page_mm: (210.0, 297.0) });
+        app.source =
+            Some(Source { path: PathBuf::from("test.pdf"), bytes: Arc::new(pdf(pages)), pages, page_mm: (210.0, 297.0), pdfx: Default::default() });
         app
     }
 
