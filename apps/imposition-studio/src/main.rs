@@ -373,7 +373,13 @@ impl App {
         ui.checkbox(&mut d.turn_all, "Turn every page upside down");
         ui.add_space(6.0);
         ui.checkbox(&mut d.auto_gutter, "Work out the gap between pages");
-        ui.add_enabled_ui(!d.auto_gutter, |ui| length(ui, "Gap", &mut d.gutter, self.inches, 0.0..=200.0));
+        ui.add_enabled_ui(!d.auto_gutter, |ui| {
+            length(ui, if d.gap_down_apart { "Gap across" } else { "Gap" }, &mut d.gutter, self.inches, 0.0..=200.0);
+            ui.checkbox(&mut d.gap_down_apart, "A different gap between rows");
+            if d.gap_down_apart {
+                length(ui, "Gap down", &mut d.gap_down, self.inches, 0.0..=200.0);
+            }
+        });
         ui.add_enabled_ui(d.layout == "saddle_stitch", |ui| length(ui, "Creep per sheet", &mut d.creep, self.inches, 0.0..=10.0));
         ui.add_enabled_ui(d.layout == "saddle_stitch", |ui| {
             ui.horizontal(|ui| {
@@ -501,6 +507,25 @@ impl App {
             length(ui, "Mark length", &mut d.crop_length, self.inches, 1.0..=30.0);
         });
         ui.add_enabled_ui(d.layout == "saddle_stitch", |ui| ui.checkbox(&mut d.fold, "Fold marks"));
+        ui.horizontal(|ui| {
+            ui.label("Mark colour");
+            ui.color_edit_button_rgb(&mut d.mark_color);
+            if ui.small_button("Black").clicked() {
+                d.mark_color = [0.0, 0.0, 0.0];
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Mark weight");
+            ui.add(egui::DragValue::new(&mut d.mark_weight).range(0.1..=4.0).speed(0.05).max_decimals(2).suffix(" pt"));
+        });
+        ui.add_enabled_ui(d.layout == "saddle_stitch", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Marks on");
+                for (key, name) in [("both", "Both sides"), ("front", "Front only"), ("back", "Back only")] {
+                    ui.selectable_value(&mut d.mark_sides, key.to_owned(), name);
+                }
+            });
+        });
         ui.add_space(6.0);
         length(ui, "Bleed", &mut d.bleed, self.inches, 0.0..=50.0);
     }

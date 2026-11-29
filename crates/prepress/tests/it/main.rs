@@ -83,6 +83,40 @@ fn a_section_size_that_is_not_a_multiple_of_four_is_refused() {
     assert!(Template::from_json(bad).is_err());
 }
 
+/// The text of every page's content stream, for looking at the marks drawn.
+fn streams(bytes: Vec<u8>) -> Vec<String> {
+    let doc = Document::open(Arc::new(bytes)).expect("output opens");
+    pdfcraft_model::pages(&doc)
+        .iter()
+        .map(|p| {
+            let contents = p.dict.get(b"Contents").expect("contents");
+            let bytes: Vec<u8> = DecodeBudget::page().decode_contents(&doc, contents).into_iter().flatten().flatten().collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn marks_take_their_colour_and_only_the_chosen_side() {
+    let t = template(
+        r#"{"version":1,"sheet":{"size":[450,320]},"layout":{"kind":"saddle_stitch"},"marks":{"crop":"outside","fold":true,"color":[1,0,0.5],"weight":1,"sides":"front"}}"#,
+    );
+    let src = Document::open(Arc::new(source(8))).expect("source opens");
+    let s = streams(impose(&src, &t).expect("imposes"));
+    assert!(s[0].contains("1 0 0.5 RG"), "the front carries the coloured marks");
+    assert!(!s[1].contains(" RG"), "the back carries none");
+}
+
+#[test]
+fn the_gap_down_is_kept_apart_from_the_gap_across() {
+    let t = template(
+        r#"{"version":1,"sheet":{"size":[300,300],"margin":0},"layout":{"kind":"sequential","cols":2,"rows":2},"gutter":0,"gutter_down":40}"#,
+    );
+    let src = Document::open(Arc::new(source(4))).expect("source opens");
+    assert!(impose(&src, &t).is_ok());
+    assert!(Template::from_json(r#"{"version":1,"sheet":{"size":[300,300]},"layout":{"kind":"sequential"},"gutter_down":-1}"#).is_err());
+}
+
 #[test]
 fn every_source_page_is_placed_exactly_once() {
     let src = Document::open(Arc::new(source(10))).expect("source opens");

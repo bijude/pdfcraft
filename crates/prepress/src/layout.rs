@@ -58,9 +58,10 @@ fn grid(area: f64, cell: f64, gap: f64) -> u32 {
 
 /// Best fit for step and repeat: try unrotated and 90-degree rotated cells,
 /// return whichever places more copies (unrotated wins ties).
-pub fn best_fit(area_w: f64, area_h: f64, cell_w: f64, cell_h: f64, gutter: f64) -> Fit {
-    let a = Fit { cols: grid(area_w, cell_w, gutter), rows: grid(area_h, cell_h, gutter), rotation: Rotation::None };
-    let b = Fit { cols: grid(area_w, cell_h, gutter), rows: grid(area_h, cell_w, gutter), rotation: Rotation::Quarter };
+pub fn best_fit(area: (f64, f64), cell: (f64, f64), gutter: (f64, f64)) -> Fit {
+    let ((area_w, area_h), (cell_w, cell_h), (gx, gy)) = (area, cell, gutter);
+    let a = Fit { cols: grid(area_w, cell_w, gx), rows: grid(area_h, cell_h, gy), rotation: Rotation::None };
+    let b = Fit { cols: grid(area_w, cell_h, gx), rows: grid(area_h, cell_w, gy), rotation: Rotation::Quarter };
     if b.count() > a.count() { b } else { a }
 }
 
@@ -107,19 +108,26 @@ mod tests {
     #[test]
     fn best_fit_rotates_when_better() {
         // 100x300 cells on a 300x100 area: only fits rotated.
-        let f = best_fit(300.0, 100.0, 100.0, 300.0, 0.0);
+        let f = best_fit((300.0, 100.0), (100.0, 300.0), (0.0, 0.0));
         assert_eq!(f.rotation, Rotation::Quarter);
         assert_eq!(f.count(), 1);
         // 6 across rotated beats 0 unrotated: 50x100 cells on 300x50 area -> rotated 100x50 gives 3.
-        assert_eq!(best_fit(300.0, 50.0, 50.0, 100.0, 0.0).count(), 3);
+        assert_eq!(best_fit((300.0, 50.0), (50.0, 100.0), (0.0, 0.0)).count(), 3);
         // Square-ish: unrotated wins ties.
-        assert_eq!(best_fit(200.0, 200.0, 100.0, 100.0, 0.0).rotation, Rotation::None);
+        assert_eq!(best_fit((200.0, 200.0), (100.0, 100.0), (0.0, 0.0)).rotation, Rotation::None);
+    }
+
+    #[test]
+    fn the_gap_down_can_differ_from_the_gap_across() {
+        // 100 mm cells: 210 across holds two with a 10 mm gap; 210 down holds only one when the gap down is 20 mm.
+        assert_eq!(best_fit((210.0, 210.0), (100.0, 100.0), (10.0, 10.0)).count(), 4);
+        assert_eq!(best_fit((210.0, 210.0), (100.0, 100.0), (10.0, 20.0)).count(), 2);
     }
 
     #[test]
     fn gutter_counts() {
-        assert_eq!(best_fit(210.0, 100.0, 100.0, 100.0, 10.0).count(), 2); // 100+10+100=210
-        assert_eq!(best_fit(209.0, 100.0, 100.0, 100.0, 10.0).count(), 1);
+        assert_eq!(best_fit((210.0, 100.0), (100.0, 100.0), (10.0, 10.0)).count(), 2); // 100+10+100=210
+        assert_eq!(best_fit((209.0, 100.0), (100.0, 100.0), (10.0, 10.0)).count(), 1);
     }
 
     #[test]

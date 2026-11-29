@@ -33,6 +33,14 @@ pub struct Override {
     pub action: Action,
 }
 
+/// Which sides of a sheet carry the printer's marks. A one-sided job has only a front.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkSides {
+    Both,
+    Front,
+    Back,
+}
+
 #[derive(Debug, Clone)]
 pub struct Template {
     pub overrides: Vec<Override>,
@@ -42,10 +50,16 @@ pub struct Template {
     pub cols: u32,
     pub rows: u32,
     pub gutter: Option<f64>, // None = automatic
+    /// Gap between rows when it differs from the gap between columns.
+    pub gutter_down: Option<f64>,
     pub crop: CropStyle,
     pub crop_offset: f64,
     pub crop_length: f64,
     pub fold: bool,
+    /// Line weight (points) and colour (red, green, blue, each 0 to 1) of every mark, and which sides carry them.
+    pub mark_weight: f64,
+    pub mark_rgb: (f64, f64, f64),
+    pub mark_sides: MarkSides,
     pub bleed: f64,
     pub creep: f64,
     pub margin: f64,
@@ -143,10 +157,30 @@ impl Template {
             cols,
             rows,
             gutter,
+            gutter_down: match j.get("gutter_down") {
+                None | Some(J::Null) => None,
+                Some(v) => Some(v.num().filter(|g| *g >= 0.0).ok_or("gutter_down must be a number of at least 0")?),
+            },
             crop,
             crop_offset: marks.and_then(|m| m.get("offset")).and_then(J::num).unwrap_or(3.0),
             crop_length: marks.and_then(|m| m.get("length")).and_then(J::num).unwrap_or(5.0),
             fold: marks.and_then(|m| m.get("fold")).and_then(J::bool).unwrap_or(false),
+            mark_weight: marks.and_then(|m| m.get("weight")).and_then(J::num).filter(|w| *w > 0.0 && *w <= 8.0).unwrap_or(0.25),
+            mark_rgb: match marks.and_then(|m| m.get("color")).and_then(J::arr) {
+                Some([r, g, b]) => (
+                    r.num().ok_or("marks.color")?.clamp(0.0, 1.0),
+                    g.num().ok_or("marks.color")?.clamp(0.0, 1.0),
+                    b.num().ok_or("marks.color")?.clamp(0.0, 1.0),
+                ),
+                Some(_) => return Err("marks.color must be [red, green, blue]".into()),
+                None => (0.0, 0.0, 0.0),
+            },
+            mark_sides: match marks.and_then(|m| m.get("sides")).and_then(J::str) {
+                None | Some("both") => MarkSides::Both,
+                Some("front") => MarkSides::Front,
+                Some("back") => MarkSides::Back,
+                Some(o) => return Err(format!("unknown marks.sides {o}")),
+            },
             bleed: n(&j, &["bleed", "size"]).unwrap_or(0.0),
             creep: n(&j, &["creep", "per_sheet"]).unwrap_or(0.0),
             margin: n(&j, &["sheet", "margin"]).unwrap_or(10.0),
@@ -162,6 +196,12 @@ impl Template {
             },
             turn_all: layout.get("turn_all").and_then(J::bool).unwrap_or(false),
         })
+    }
+
+    /// The gap across and the gap down, in millimetres.
+    pub fn gaps(&self) -> (f64, f64) {
+        let across = self.effective_gutter();
+        (across, self.gutter_down.unwrap_or(across))
     }
 
     pub fn effective_gutter(&self) -> f64 {

@@ -80,10 +80,17 @@ pub struct Draft {
     pub rows: u32,
     pub auto_gutter: bool,
     pub gutter: f64,
+    /// A different gap between rows than between columns.
+    pub gap_down_apart: bool,
+    pub gap_down: f64,
     pub crop: String,
     pub crop_offset: f64,
     pub crop_length: f64,
     pub fold: bool,
+    /// Line weight in points, colour (red, green, blue, 0 to 1) and which sides carry the marks.
+    pub mark_weight: f64,
+    pub mark_color: [f32; 3],
+    pub mark_sides: String,
     pub creep: f64,
     /// Pages in each section of a bound book; 0 = a single folded booklet.
     pub section_pages: u32,
@@ -108,10 +115,15 @@ impl Default for Draft {
             rows: 1,
             auto_gutter: true,
             gutter: 0.0,
+            gap_down_apart: false,
+            gap_down: 0.0,
             crop: "outside".into(),
             crop_offset: 3.0,
             crop_length: 5.0,
             fold: true,
+            mark_weight: 0.25,
+            mark_color: [0.0, 0.0, 0.0],
+            mark_sides: "both".into(),
             creep: 0.0,
             section_pages: 0,
             bleed: 0.0,
@@ -169,7 +181,8 @@ impl Draft {
             "sheet": { "size": [self.sheet_w, self.sheet_h], "margin": self.margin },
             "layout": { "kind": self.layout, "cols": self.cols, "rows": self.rows, "align": [f64::from(self.align_h.min(2)) / 2.0, f64::from(self.align_v.min(2)) / 2.0], "turn_all": self.turn_all, "section_pages": if booklet && self.section_pages >= 4 { json!(self.section_pages / 4 * 4) } else { serde_json::Value::Null } },
             "gutter": if self.auto_gutter { json!("auto") } else { json!(self.gutter) },
-            "marks": { "crop": self.crop, "offset": self.crop_offset, "length": self.crop_length, "fold": booklet && self.fold },
+            "gutter_down": if self.gap_down_apart && !self.auto_gutter { json!(self.gap_down) } else { serde_json::Value::Null },
+            "marks": { "crop": self.crop, "offset": self.crop_offset, "length": self.crop_length, "fold": booklet && self.fold, "weight": self.mark_weight, "color": self.mark_color, "sides": if booklet { self.mark_sides.as_str() } else { "both" } },
             "bleed": { "size": self.bleed },
             "creep": { "per_sheet": if booklet { self.creep } else { 0.0 } },
             "overrides": self.edits.iter().filter(|e| e.position >= 1 && e.position <= self.positions()).map(|e| {
@@ -207,6 +220,13 @@ mod tests {
 
     fn parse(d: &Draft) -> serde_json::Value {
         serde_json::from_str(&d.template_json()).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_separate_gap_down_is_sent_only_when_asked_for_and_set_by_hand() {
+        let d = Draft { auto_gutter: false, gap_down_apart: true, gap_down: 7.0, ..Draft::default() };
+        assert_eq!(parse(&d)["gutter_down"].as_f64(), Some(7.0));
+        assert!(parse(&Draft { auto_gutter: true, ..d.clone() })["gutter_down"].is_null());
     }
 
     #[test]

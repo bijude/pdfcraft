@@ -10,7 +10,7 @@ use crate::geometry::CropStyle;
 use crate::layout::{Rotation, best_fit, creep_shift, section_positions, sectioned_saddle_stitch};
 use crate::order::{Cell, cut_and_collate, saddle_stitch, sequential};
 use crate::placement::{Line, Rect, crop_marks, fold_marks, place_grid};
-use crate::template::{Action, Kind, Side, Template};
+use crate::template::{Action, Kind, MarkSides, Side, Template};
 
 const PT: f64 = 72.0 / 25.4;
 
@@ -33,6 +33,8 @@ struct SideSpec {
     creep_at: (u32, u32),
     cells: Vec<Cell>,
     flip: Vec<bool>,
+    /// The back of a sheet (only a booklet has one).
+    back: bool,
 }
 
 fn n(v: f64) -> String {
@@ -42,7 +44,7 @@ fn n(v: f64) -> String {
 }
 
 fn base_sides(kind: Kind, pages: u32, cells: u32, section: Option<u32>) -> Result<Vec<SideSpec>, PrepressError> {
-    let plain = |sheet: u32, cells: Vec<Cell>| SideSpec { sheet, creep_at: (0, 1), flip: vec![false; cells.len()], cells };
+    let plain = |sheet: u32, cells: Vec<Cell>| SideSpec { sheet, creep_at: (0, 1), flip: vec![false; cells.len()], cells, back: false };
     Ok(match kind {
         Kind::SaddleStitch => {
             let (sheets, at) = match section {
@@ -54,7 +56,8 @@ fn base_sides(kind: Kind, pages: u32, cells: u32, section: Option<u32>) -> Resul
                     (sheets, at)
                 }
             };
-            let side = |sheet: u32, creep_at: (u32, u32), cells: Vec<Cell>| SideSpec { sheet, creep_at, flip: vec![false; cells.len()], cells };
+            let side =
+                |sheet: u32, creep_at: (u32, u32), cells: Vec<Cell>| SideSpec { sheet, creep_at, flip: vec![false; cells.len()], cells, back: false };
             sheets.into_iter().zip(at).zip(0u32..).flat_map(|((s, at), i)| [side(i, at, s.front), side(i, at, s.back)]).collect()
         }
         Kind::Sequential => sequential(pages, cells).into_iter().zip(0u32..).map(|(c, i)| plain(i, c)).collect(),
@@ -153,7 +156,7 @@ struct Job<'a> {
     rows: u32,
     cell_mm: (f64, f64),
     rotated: bool,
-    gutter: f64,
+    gutter: (f64, f64),
     forms: &'a [ObjRef],
     to_display: &'a [Matrix],
 }
@@ -196,9 +199,17 @@ fn side_content(job: &Job<'_>, side: &SideSpec, side_flip: &[bool]) -> (String, 
             n(uf)
         ));
     }
-    c.push_str("0.25 w 0 0 0 RG\n");
-    for l in mark_lines(t, (t.sheet_w, t.sheet_h), &cells) {
-        c.push_str(&format!("{} {} m {} {} l S\n", n(l.x1 * PT), n(l.y1 * PT), n(l.x2 * PT), n(l.y2 * PT)));
+    let wanted = match t.mark_sides {
+        MarkSides::Both => true,
+        MarkSides::Front => !side.back,
+        MarkSides::Back => side.back,
+    };
+    if wanted {
+        let (r, g, b) = t.mark_rgb;
+        c.push_str(&format!("{} w {} {} {} RG\n", n(t.mark_weight), n(r), n(g), n(b)));
+        for l in mark_lines(t, (t.sheet_w, t.sheet_h), &cells) {
+            c.push_str(&format!("{} {} m {} {} l S\n", n(l.x1 * PT), n(l.y1 * PT), n(l.x2 * PT), n(l.y2 * PT)));
+        }
     }
     (c, used)
 }
@@ -218,16 +229,21 @@ pub fn impose(src: &Document, t: &Template) -> Result<Vec<u8>, PrepressError> {
     let (pw_pt, ph_pt) = check_uniform(&sizes)?;
     let (pw, ph) = (pw_pt / PT, ph_pt / PT);
     let count = u32::try_from(pages.len()).map_err(|_| PrepressError::Invalid("too many pages".into()))?;
-    let gutter = t.effective_gutter();
+    let gutter = t.gaps();
     let (mut cols, mut rows, mut rotated) = (t.cols, t.rows, false);
     if t.kind == Kind::StepRepeat {
-        let fit = best_fit(t.sheet_w - 2.0 * t.margin, t.sheet_h - 2.0 * t.margin, pw, ph, gutter);
+        let fit = best_fit((t.sheet_w - 2.0 * t.margin, t.sheet_h - 2.0 * t.margin), (pw, ph), gutter);
         if fit.count() == 0 {
             return invalid("the page does not fit on the sheet inside the margins");
         }
         (cols, rows, rotated) = (fit.cols, fit.rows, fit.rotation == Rotation::Quarter);
     }
     let mut sides = base_sides(t.kind, count, cols * rows, t.section)?;
+    if t.kind == Kind::SaddleStitch {
+        for (i, s) in sides.iter_mut().enumerate() {
+            s.back = i % 2 == 1;
+        }
+    }
     apply_overrides(&mut sides, t, count)?;
 
     let mut doc = src.clone();
