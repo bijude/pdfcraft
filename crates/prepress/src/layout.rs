@@ -19,6 +19,20 @@ pub fn sectioned_saddle_stitch(pages: u32, per_section: u32) -> Result<Vec<Sheet
     Ok(out)
 }
 
+/// For each sheet that `sectioned_saddle_stitch` makes: its place within its section and how many sheets the section has.
+/// Creep is worked out inside a section, because each section is folded and gathered on its own.
+pub fn section_positions(pages: u32, per_section: u32) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < pages && per_section > 0 {
+        let n = per_section.min(pages - start);
+        let sheets = n.div_ceil(4);
+        out.extend((0..sheets).map(|i| (i, sheets)));
+        start += n;
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rotation {
     None,
@@ -68,6 +82,13 @@ mod tests {
         // Pages 1 and 8 share sheet 1 front (order within the pair follows saddle stitch: 8 | 1).
         assert_eq!(s[0].front, vec![Some(8), Some(1)]);
         assert_eq!(s[2].front, vec![Some(16), Some(9)]);
+    }
+
+    #[test]
+    fn creep_is_counted_inside_each_section() {
+        // 20 pages in sections of 8: two full sections of two sheets, then a short one of one sheet.
+        assert_eq!(section_positions(20, 8), vec![(0, 2), (1, 2), (0, 2), (1, 2), (0, 1)]);
+        assert_eq!(section_positions(20, 8).len(), sectioned_saddle_stitch(20, 8).map_or(0, |s| s.len()));
     }
 
     #[test]

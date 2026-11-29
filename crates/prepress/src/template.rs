@@ -49,6 +49,8 @@ pub struct Template {
     pub bleed: f64,
     pub creep: f64,
     pub margin: f64,
+    /// Pages in each section of a bound book (a multiple of 4); None = one booklet.
+    pub section: Option<u32>,
     /// Where the block of pages sits inside the margins: across then down, each 0 to 1 (0.5 = centred).
     pub align: (f64, f64),
     /// Turn every page half way round.
@@ -148,6 +150,11 @@ impl Template {
             bleed: n(&j, &["bleed", "size"]).unwrap_or(0.0),
             creep: n(&j, &["creep", "per_sheet"]).unwrap_or(0.0),
             margin: n(&j, &["sheet", "margin"]).unwrap_or(10.0),
+            section: match layout.get("section_pages").and_then(J::num) {
+                Some(s) if kind == Kind::SaddleStitch && s >= 4.0 && s.fract() == 0.0 && (s as u32).is_multiple_of(4) => Some(s as u32),
+                Some(_) => return Err("section_pages must be a multiple of 4, at least 4, and belongs to a booklet".into()),
+                None => None,
+            },
             align: match layout.get("align").and_then(J::arr) {
                 Some([h, v]) => (h.num().ok_or("layout.align")?.clamp(0.0, 1.0), v.num().ok_or("layout.align")?.clamp(0.0, 1.0)),
                 Some(_) => return Err("layout.align must be [across, down]".into()),

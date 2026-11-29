@@ -68,6 +68,22 @@ fn booklet_puts_the_last_page_beside_the_first() {
 }
 
 #[test]
+fn a_bound_book_is_folded_in_sections() {
+    let t = template(r#"{"version":1,"sheet":{"size":[450,320]},"layout":{"kind":"saddle_stitch","section_pages":8}}"#);
+    let src = Document::open(Arc::new(source(16))).expect("source opens");
+    let sheets = drawn(impose(&src, &t).expect("imposes"));
+    assert_eq!(sheets.len(), 8, "two sections of one sheet, two sides each");
+    assert_eq!(sheets[0], vec![8, 1]);
+    assert_eq!(sheets[4], vec![16, 9], "the second section starts again from its own first page");
+}
+
+#[test]
+fn a_section_size_that_is_not_a_multiple_of_four_is_refused() {
+    let bad = r#"{"version":1,"sheet":{"size":[450,320]},"layout":{"kind":"saddle_stitch","section_pages":6}}"#;
+    assert!(Template::from_json(bad).is_err());
+}
+
+#[test]
 fn every_source_page_is_placed_exactly_once() {
     let src = Document::open(Arc::new(source(10))).expect("source opens");
     let sheets = drawn(impose(&src, &template(BOOKLET)).expect("imposes"));

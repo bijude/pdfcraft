@@ -7,7 +7,7 @@ use pdfcraft_content::Matrix;
 use pdfcraft_cos::{DecodeBudget, Dict, Document, ObjRef, Object, SaveOptions, Stream, write_full};
 
 use crate::geometry::CropStyle;
-use crate::layout::{Rotation, best_fit, creep_shift};
+use crate::layout::{Rotation, best_fit, creep_shift, section_positions, sectioned_saddle_stitch};
 use crate::order::{Cell, cut_and_collate, saddle_stitch, sequential};
 use crate::placement::{Line, Rect, crop_marks, fold_marks, place_grid};
 use crate::template::{Action, Kind, Side, Template};
@@ -29,6 +29,8 @@ fn invalid<T>(msg: impl Into<String>) -> Result<T, PrepressError> {
 /// One side of one sheet: its 0-based sheet number, the page in each cell, and which cells turn 180°.
 struct SideSpec {
     sheet: u32,
+    /// Where the sheet falls among those folded together (its place, and how many), for creep.
+    creep_at: (u32, u32),
     cells: Vec<Cell>,
     flip: Vec<bool>,
 }
@@ -39,14 +41,26 @@ fn n(v: f64) -> String {
     if s == "-0" { "0".into() } else { s.into() }
 }
 
-fn base_sides(kind: Kind, pages: u32, cells: u32) -> Vec<SideSpec> {
-    let plain = |sheet: u32, cells: Vec<Cell>| SideSpec { sheet, flip: vec![false; cells.len()], cells };
-    match kind {
-        Kind::SaddleStitch => saddle_stitch(pages).into_iter().zip(0u32..).flat_map(|(s, i)| [plain(i, s.front), plain(i, s.back)]).collect(),
+fn base_sides(kind: Kind, pages: u32, cells: u32, section: Option<u32>) -> Result<Vec<SideSpec>, PrepressError> {
+    let plain = |sheet: u32, cells: Vec<Cell>| SideSpec { sheet, creep_at: (0, 1), flip: vec![false; cells.len()], cells };
+    Ok(match kind {
+        Kind::SaddleStitch => {
+            let (sheets, at) = match section {
+                Some(per) => (sectioned_saddle_stitch(pages, per).map_err(PrepressError::Invalid)?, section_positions(pages, per)),
+                None => {
+                    let sheets = saddle_stitch(pages);
+                    let m = u32::try_from(sheets.len()).unwrap_or(0);
+                    let at = (0..m).map(|i| (i, m)).collect();
+                    (sheets, at)
+                }
+            };
+            let side = |sheet: u32, creep_at: (u32, u32), cells: Vec<Cell>| SideSpec { sheet, creep_at, flip: vec![false; cells.len()], cells };
+            sheets.into_iter().zip(at).zip(0u32..).flat_map(|((s, at), i)| [side(i, at, s.front), side(i, at, s.back)]).collect()
+        }
         Kind::Sequential => sequential(pages, cells).into_iter().zip(0u32..).map(|(c, i)| plain(i, c)).collect(),
         Kind::CutAndCollate => cut_and_collate(pages, cells).into_iter().zip(0u32..).map(|(c, i)| plain(i, c)).collect(),
         Kind::StepRepeat => (0..pages).map(|i| plain(i, vec![Some(i + 1); cells as usize])).collect(),
-    }
+    })
 }
 
 fn apply_overrides(sides: &mut [SideSpec], t: &Template, pages: u32) -> Result<(), PrepressError> {
@@ -140,7 +154,6 @@ struct Job<'a> {
     cell_mm: (f64, f64),
     rotated: bool,
     gutter: f64,
-    total_sheets: u32,
     forms: &'a [ObjRef],
     to_display: &'a [Matrix],
 }
@@ -152,7 +165,7 @@ fn side_content(job: &Job<'_>, side: &SideSpec, side_flip: &[bool]) -> (String, 
     let align = if t.kind == Kind::SaddleStitch { (0.5, 0.5) } else { t.align };
     let mut cells = place_grid((t.sheet_w, t.sheet_h), job.cell_mm, (job.cols, job.rows), job.gutter, t.margin, align);
     if t.kind == Kind::SaddleStitch {
-        let shift = creep_shift(side.sheet, job.total_sheets, t.creep);
+        let shift = creep_shift(side.creep_at.0, side.creep_at.1, t.creep);
         if let [left, right] = cells.as_mut_slice() {
             left.x -= shift;
             right.x += shift;
@@ -214,10 +227,8 @@ pub fn impose(src: &Document, t: &Template) -> Result<Vec<u8>, PrepressError> {
         }
         (cols, rows, rotated) = (fit.cols, fit.rows, fit.rotation == Rotation::Quarter);
     }
-    let mut sides = base_sides(t.kind, count, cols * rows);
+    let mut sides = base_sides(t.kind, count, cols * rows, t.section)?;
     apply_overrides(&mut sides, t, count)?;
-    let total_sheets =
-        if t.kind == Kind::SaddleStitch { u32::try_from(sides.len() / 2).unwrap_or(0) } else { u32::try_from(sides.len()).unwrap_or(0) };
 
     let mut doc = src.clone();
     let mut forms = Vec::with_capacity(pages.len());
@@ -226,7 +237,7 @@ pub fn impose(src: &Document, t: &Template) -> Result<Vec<u8>, PrepressError> {
     }
     let to_display: Vec<Matrix> = pages.iter().map(|p| Matrix(p.view_matrix(src)).invert().unwrap_or_default()).collect();
     let cell_mm = if rotated { (ph, pw) } else { (pw, ph) };
-    let job = Job { t, cols, rows, cell_mm, rotated, gutter, total_sheets, forms: &forms, to_display: &to_display };
+    let job = Job { t, cols, rows, cell_mm, rotated, gutter, forms: &forms, to_display: &to_display };
 
     let pages_root = doc.add(Object::Null);
     let mut kids = Vec::new();

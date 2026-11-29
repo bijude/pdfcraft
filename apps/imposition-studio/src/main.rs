@@ -375,6 +375,20 @@ impl App {
         ui.checkbox(&mut d.auto_gutter, "Work out the gap between pages");
         ui.add_enabled_ui(!d.auto_gutter, |ui| length(ui, "Gap", &mut d.gutter, self.inches, 0.0..=200.0));
         ui.add_enabled_ui(d.layout == "saddle_stitch", |ui| length(ui, "Creep per sheet", &mut d.creep, self.inches, 0.0..=10.0));
+        ui.add_enabled_ui(d.layout == "saddle_stitch", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Pages per section");
+                ui.add(
+                    egui::DragValue::new(&mut d.section_pages)
+                        .range(0..=64)
+                        .speed(4.0)
+                        .custom_formatter(|n, _| if n < 4.0 { "whole book".to_owned() } else { format!("{n:.0}") }),
+                );
+            });
+        });
+        if d.layout == "saddle_stitch" && d.section_pages >= 4 {
+            look::caption(ui, "For a perfect-bound book: each section is folded on its own, and creep restarts in each.");
+        }
         ui.add_space(12.0);
         egui::Frame::new().fill(look::BAR).stroke(egui::Stroke::new(1.0, look::LINE)).corner_radius(8).inner_margin(egui::Margin::same(12)).show(
             ui,
