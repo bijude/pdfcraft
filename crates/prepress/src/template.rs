@@ -56,6 +56,8 @@ pub struct Template {
     pub crop_offset: f64,
     pub crop_length: f64,
     pub fold: bool,
+    /// Text stuck onto the sheets.
+    pub elements: Vec<crate::elements::Element>,
     /// Line weight (points) and colour (red, green, blue, each 0 to 1) of every mark, and which sides carry them.
     pub mark_weight: f64,
     pub mark_rgb: (f64, f64, f64),
@@ -164,6 +166,10 @@ impl Template {
             crop,
             crop_offset: marks.and_then(|m| m.get("offset")).and_then(J::num).unwrap_or(3.0),
             crop_length: marks.and_then(|m| m.get("length")).and_then(J::num).unwrap_or(5.0),
+            elements: match j.get("elements").and_then(J::arr) {
+                Some(list) => list.iter().map(crate::elements::Element::from_json).collect::<Result<Vec<_>, _>>()?,
+                None => Vec::new(),
+            },
             fold: marks.and_then(|m| m.get("fold")).and_then(J::bool).unwrap_or(false),
             mark_weight: marks.and_then(|m| m.get("weight")).and_then(J::num).filter(|w| *w > 0.0 && *w <= 8.0).unwrap_or(0.25),
             mark_rgb: match marks.and_then(|m| m.get("color")).and_then(J::arr) {

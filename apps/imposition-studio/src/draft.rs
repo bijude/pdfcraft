@@ -43,6 +43,50 @@ pub fn paper_name(w: f64, h: f64) -> &'static str {
     PAPERS.iter().find(|(_, pw, ph)| (pw - w).abs() < 0.5 && (ph - h).abs() < 0.5).map_or("Custom", |p| p.0)
 }
 
+/// A piece of text stuck onto the sheets or the pages: a label, a page number, a running number.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Stuck {
+    /// Words, with {page}, {sheet}, {sheets}, {side} and {counter} standing for their values.
+    pub text: String,
+    /// On every "page" placed, or once on every "sheet".
+    pub scope: String,
+    /// Where in the page or sheet, each 0, 1 or 2: left/middle/right and top/middle/bottom.
+    pub at_h: u8,
+    pub at_v: u8,
+    pub size: f64,
+    pub prefix: String,
+    pub start: u32,
+    pub digits: u32,
+    /// "both", "front" or "back".
+    pub sides: String,
+}
+
+impl Default for Stuck {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            scope: "page".into(),
+            at_h: 1,
+            at_v: 2,
+            size: 8.0,
+            prefix: String::new(),
+            start: 1,
+            digits: 0,
+            sides: "both".into(),
+        }
+    }
+}
+
+/// Ready-made pieces of stuck-on text to start from.
+pub fn stuck_examples() -> Vec<(&'static str, Stuck)> {
+    vec![
+        ("Page number", Stuck { text: "{page}".into(), ..Stuck::default() }),
+        ("Sheet label", Stuck { text: "Sheet {sheet} of {sheets} {side}".into(), scope: "sheet".into(), at_v: 0, ..Stuck::default() }),
+        ("Running number", Stuck { text: "{counter}".into(), prefix: "ABC-".into(), digits: 6, at_h: 2, ..Stuck::default() }),
+    ]
+}
+
 /// A change to one position of the layout: leave it empty, put another page there, or turn it half way round.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Edit {
@@ -101,6 +145,8 @@ pub struct Draft {
     /// Turn every page upside down.
     pub turn_all: bool,
     pub edits: Vec<Edit>,
+    /// Text stuck onto pages or sheets.
+    pub stuck: Vec<Stuck>,
 }
 
 impl Default for Draft {
@@ -131,6 +177,7 @@ impl Default for Draft {
             align_v: 1,
             turn_all: false,
             edits: Vec::new(),
+            stuck: Vec::new(),
         }
     }
 }
@@ -181,6 +228,17 @@ impl Draft {
             "sheet": { "size": [self.sheet_w, self.sheet_h], "margin": self.margin },
             "layout": { "kind": self.layout, "cols": self.cols, "rows": self.rows, "align": [f64::from(self.align_h.min(2)) / 2.0, f64::from(self.align_v.min(2)) / 2.0], "turn_all": self.turn_all, "section_pages": if booklet && self.section_pages >= 4 { json!(self.section_pages / 4 * 4) } else { serde_json::Value::Null } },
             "gutter": if self.auto_gutter { json!("auto") } else { json!(self.gutter) },
+            "elements": self.stuck.iter().filter(|s| !s.text.is_empty()).map(|s| json!({
+                "text": s.text,
+                "scope": s.scope,
+                "anchor": [f64::from(s.at_h.min(2)) / 2.0, f64::from(s.at_v.min(2)) / 2.0],
+                "size": s.size,
+                "prefix": s.prefix,
+                "start": s.start,
+                "digits": s.digits,
+                "sides": if booklet { s.sides.as_str() } else { "both" },
+                "nudge": [0.0, if s.at_v == 2 { 4.0 } else if s.at_v == 0 { -4.0 } else { 0.0 }],
+            })).collect::<Vec<_>>(),
             "gutter_down": if self.gap_down_apart && !self.auto_gutter { json!(self.gap_down) } else { serde_json::Value::Null },
             "marks": { "crop": self.crop, "offset": self.crop_offset, "length": self.crop_length, "fold": booklet && self.fold, "weight": self.mark_weight, "color": self.mark_color, "sides": if booklet { self.mark_sides.as_str() } else { "both" } },
             "bleed": { "size": self.bleed },
@@ -220,6 +278,20 @@ mod tests {
 
     fn parse(d: &Draft) -> serde_json::Value {
         serde_json::from_str(&d.template_json()).unwrap_or_default()
+    }
+
+    #[test]
+    fn stuck_on_text_reaches_the_engine_and_empty_text_is_left_out() {
+        let mut stuck = draft_examples();
+        stuck.push(Stuck::default());
+        let d = Draft { stuck, ..Draft::default() };
+        let t = parse(&d);
+        assert_eq!(t["elements"].as_array().map(Vec::len), Some(3));
+        assert!(pdfcraft_prepress::template::Template::from_json(&d.template_json()).is_ok());
+    }
+
+    fn draft_examples() -> Vec<Stuck> {
+        stuck_examples().into_iter().map(|(_, s)| s).collect()
     }
 
     #[test]

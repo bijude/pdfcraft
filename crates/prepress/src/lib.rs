@@ -1,6 +1,7 @@
 //! Layer L4: prepress. Imposition page order and sheet geometry; no PDF I/O.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod elements;
 pub mod geometry;
 pub mod impose;
 pub mod json;

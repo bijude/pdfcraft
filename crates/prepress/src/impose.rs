@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use pdfcraft_content::Matrix;
 use pdfcraft_cos::{DecodeBudget, Dict, Document, ObjRef, Object, SaveOptions, Stream, write_full};
 
+use crate::elements::{self, Scope};
 use crate::geometry::CropStyle;
 use crate::layout::{Rotation, best_fit, creep_shift, section_positions, sectioned_saddle_stitch};
 use crate::order::{Cell, cut_and_collate, saddle_stitch, sequential};
@@ -157,6 +158,8 @@ struct Job<'a> {
     cell_mm: (f64, f64),
     rotated: bool,
     gutter: (f64, f64),
+    /// How many sheets the job has.
+    sheets: u32,
     forms: &'a [ObjRef],
     to_display: &'a [Matrix],
 }
@@ -211,6 +214,19 @@ fn side_content(job: &Job<'_>, side: &SideSpec, side_flip: &[bool]) -> (String, 
             c.push_str(&format!("{} {} m {} {} l S\n", n(l.x1 * PT), n(l.y1 * PT), n(l.x2 * PT), n(l.y2 * PT)));
         }
     }
+    for e in t.elements.iter().filter(|e| elements::on_side(e, side.back)) {
+        let at = |page: u32| elements::Where { sheet: side.sheet, sheets: job.sheets, back: side.back, page };
+        match e.scope {
+            Scope::Sheet => c.push_str(&elements::draw(e, Rect { x: 0.0, y: 0.0, w: t.sheet_w, h: t.sheet_h }, &at(0))),
+            Scope::Page => {
+                for (r, cell) in cells.iter().zip(&side.cells) {
+                    if let Some(pg) = cell {
+                        c.push_str(&elements::draw(e, *r, &at(*pg)));
+                    }
+                }
+            }
+        }
+    }
     (c, used)
 }
 
@@ -253,7 +269,18 @@ pub fn impose(src: &Document, t: &Template) -> Result<Vec<u8>, PrepressError> {
     }
     let to_display: Vec<Matrix> = pages.iter().map(|p| Matrix(p.view_matrix(src)).invert().unwrap_or_default()).collect();
     let cell_mm = if rotated { (ph, pw) } else { (pw, ph) };
-    let job = Job { t, cols, rows, cell_mm, rotated, gutter, forms: &forms, to_display: &to_display };
+    let sheets = sides.iter().map(|s| s.sheet + 1).max().unwrap_or(0);
+    let font = if t.elements.is_empty() {
+        None
+    } else {
+        let mut f = Dict::new();
+        f.set(b"Type".to_vec(), Object::name("Font"));
+        f.set(b"Subtype".to_vec(), Object::name("Type1"));
+        f.set(b"BaseFont".to_vec(), Object::name("Helvetica"));
+        f.set(b"Encoding".to_vec(), Object::name("WinAnsiEncoding"));
+        Some(doc.add(Object::Dict(f)))
+    };
+    let job = Job { t, cols, rows, cell_mm, rotated, gutter, sheets, forms: &forms, to_display: &to_display };
 
     let pages_root = doc.add(Object::Null);
     let mut kids = Vec::new();
@@ -268,6 +295,11 @@ pub fn impose(src: &Document, t: &Template) -> Result<Vec<u8>, PrepressError> {
         let contents = doc.add(Object::Stream(Stream::flate(Dict::new(), content.as_bytes())));
         let mut res = Dict::new();
         res.set(b"XObject".to_vec(), Object::Dict(xo));
+        if let Some(f) = font {
+            let mut fonts = Dict::new();
+            fonts.set(b"Fx".to_vec(), Object::Ref(f));
+            res.set(b"Font".to_vec(), Object::Dict(fonts));
+        }
         let mut p = Dict::new();
         p.set(b"Type".to_vec(), Object::name("Page"));
         p.set(b"Parent".to_vec(), Object::Ref(pages_root));

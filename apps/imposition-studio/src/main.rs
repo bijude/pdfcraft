@@ -319,7 +319,7 @@ impl App {
                 Tab::Sheet => self.sheet_tab(ui),
                 Tab::Pages => self.pages_tab(ui),
                 Tab::Marks => self.marks_tab(ui),
-                Tab::Elements => elements_tab(ui),
+                Tab::Elements => elements_tab(ui, &mut self.draft),
                 Tab::Output => self.output_tab(ui),
             });
         });
@@ -803,10 +803,73 @@ impl App {
 }
 
 /// What the Elements section will hold; none of it is built yet, and it says so.
-fn elements_tab(ui: &mut egui::Ui) {
+fn elements_tab(ui: &mut egui::Ui, d: &mut draft::Draft) {
     look::heading(ui, "Elements");
-    ui.label(RichText::new("Not available yet").strong().color(MARKS));
-    look::caption(ui, "Planned: text and page numbers stuck on pages or sheets, registration marks and colour bars, data from a spreadsheet.");
+    look::caption(ui, "Text stuck onto every page, or onto every sheet");
+    for (name, s) in draft::stuck_examples() {
+        if look::quiet(ui, true, &format!("Add: {name}")).clicked() {
+            d.stuck.push(s);
+        }
+    }
+    look::caption(ui, "In the text, {page} {sheet} {sheets} {side} and {counter} are filled in for you.");
+    let booklet = d.layout == "saddle_stitch";
+    let mut remove = None;
+    for (i, s) in d.stuck.iter_mut().enumerate() {
+        ui.add_space(8.0);
+        ui.push_id(i, |ui| {
+            egui::Frame::new().fill(look::BAR).stroke(egui::Stroke::new(1.0, look::LINE)).corner_radius(8).inner_margin(egui::Margin::same(10)).show(
+                ui,
+                |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::TextEdit::singleline(&mut s.text).hint_text("Text").desired_width(ui.available_width()));
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut s.scope, "page".to_owned(), "On every page");
+                        ui.selectable_value(&mut s.scope, "sheet".to_owned(), "On every sheet");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Across");
+                        for (v, name) in [(0u8, "Left"), (1, "Middle"), (2, "Right")] {
+                            ui.selectable_value(&mut s.at_h, v, name);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Down");
+                        for (v, name) in [(0u8, "Top"), (1, "Middle"), (2, "Bottom")] {
+                            ui.selectable_value(&mut s.at_v, v, name);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Size");
+                        ui.add(egui::DragValue::new(&mut s.size).range(4.0..=72.0).suffix(" pt"));
+                        ui.label("Starts at");
+                        ui.add(egui::DragValue::new(&mut s.start).range(0..=999_999_999));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Prefix");
+                        ui.add(egui::TextEdit::singleline(&mut s.prefix).desired_width(70.0));
+                        ui.label("Digits");
+                        ui.add(egui::DragValue::new(&mut s.digits).range(0..=12));
+                    });
+                    if booklet {
+                        ui.horizontal(|ui| {
+                            ui.label("On");
+                            for (key, name) in [("both", "Both sides"), ("front", "Front"), ("back", "Back")] {
+                                ui.selectable_value(&mut s.sides, key.to_owned(), name);
+                            }
+                        });
+                    }
+                    if look::quiet(ui, true, "Remove").clicked() {
+                        remove = Some(i);
+                    }
+                },
+            );
+        });
+    }
+    if let Some(i) = remove {
+        d.stuck.remove(i);
+    }
+    ui.add_space(8.0);
+    look::caption(ui, "Not available yet: colour bars, registration marks, data from a spreadsheet.");
 }
 
 /// A length stored in millimetres, shown in the chosen unit.

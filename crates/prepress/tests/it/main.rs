@@ -108,6 +108,18 @@ fn marks_take_their_colour_and_only_the_chosen_side() {
 }
 
 #[test]
+fn page_numbers_and_sheet_labels_are_drawn_where_asked() {
+    let t = template(
+        r#"{"version":1,"sheet":{"size":[450,320]},"layout":{"kind":"sequential","cols":2,"rows":1},"elements":[{"text":"p{page}","scope":"page"},{"text":"{sheet}/{sheets}","sides":"front"}]}"#,
+    );
+    let src = Document::open(Arc::new(source(4))).expect("source opens");
+    let s = streams(impose(&src, &t).expect("imposes"));
+    assert_eq!(s.len(), 2);
+    assert!(s[0].contains("(p1) Tj") && s[0].contains("(p2) Tj") && s[0].contains("(1/2) Tj"));
+    assert!(s[1].contains("(p3) Tj") && s[1].contains("(2/2) Tj"));
+}
+
+#[test]
 fn the_gap_down_is_kept_apart_from_the_gap_across() {
     let t = template(
         r#"{"version":1,"sheet":{"size":[300,300],"margin":0},"layout":{"kind":"sequential","cols":2,"rows":2},"gutter":0,"gutter_down":40}"#,
