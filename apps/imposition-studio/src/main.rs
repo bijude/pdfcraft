@@ -57,6 +57,8 @@ struct App {
     new_action: String,
     new_page: u32,
     all_sheets: bool,
+    /// Set when a click on the picture chose a position, so the change panel opens.
+    edit_open: bool,
     view: View,
     shown: usize,
     /// 0 = fit the window; otherwise a multiple of the fitted size.
@@ -82,6 +84,7 @@ impl App {
             new_action: "empty".into(),
             new_page: 1,
             all_sheets: false,
+            edit_open: false,
             view: View::Overview,
             shown: 0,
             zoom: 0.0,
@@ -226,7 +229,13 @@ impl App {
     fn edit_panel(&mut self, ui: &mut egui::Ui) {
         let side = if self.shown.is_multiple_of(2) { "front" } else { "back" };
         let sheet = (self.shown / 2 + 1) as u32;
-        egui::CollapsingHeader::new(format!("Change a position (sheet {sheet}, {side})")).default_open(false).show(ui, |ui| {
+        let open = std::mem::take(&mut self.edit_open);
+        let mut header = egui::CollapsingHeader::new(format!("Change a position (sheet {sheet}, {side})"));
+        if open {
+            header = header.open(Some(true));
+        }
+        header.show(ui, |ui| {
+            ui.label("Click the picture to choose a position, or type its number.");
             ui.horizontal(|ui| {
                 ui.label("Position (numbered from the left, then down)");
                 ui.add(egui::DragValue::new(&mut self.new_position).range(1..=99));
@@ -321,7 +330,51 @@ impl App {
                 let room = ui.available_size();
                 let fit = (room.x / size.x).min(room.y / size.y).clamp(0.02, 1.0);
                 let scale = if self.zoom == 0.0 { fit } else { fit * self.zoom };
-                egui::ScrollArea::both().show(ui, |ui| ui.image((id, size * scale)));
+                let (cols, rows) = match self.draft.layout.as_str() {
+                    "saddle_stitch" => (2, 1),
+                    "sequential" | "cut_and_collate" => (self.draft.cols, self.draft.rows),
+                    _ => (0, 0),
+                };
+                let (sw, sh, margin) = (self.draft.sheet_w as f32, self.draft.sheet_h as f32, self.draft.margin as f32);
+                let mut picked = None;
+                egui::ScrollArea::both().show(ui, |ui| {
+                    let response = ui.add(egui::Image::new((id, size * scale)).sense(egui::Sense::click()));
+                    if cols == 0 {
+                        return;
+                    }
+                    // The cells are found by dividing the sheet inside its margin into equal parts, which is close
+                    // enough to tell which one is meant.
+                    let r = response.rect;
+                    let inner = egui::Rect::from_min_max(
+                        r.min + egui::vec2(r.width() * margin / sw, r.height() * margin / sh),
+                        r.max - egui::vec2(r.width() * margin / sw, r.height() * margin / sh),
+                    );
+                    let (cw, ch) = (inner.width() / cols as f32, inner.height() / rows as f32);
+                    if response.clicked() {
+                        if let Some(p) = response.interact_pointer_pos() {
+                            let (c, rw) = (
+                                ((p.x - inner.min.x) / cw).floor().clamp(0.0, cols as f32 - 1.0) as u32,
+                                ((p.y - inner.min.y) / ch).floor().clamp(0.0, rows as f32 - 1.0) as u32,
+                            );
+                            picked = Some(rw * cols + c + 1);
+                        }
+                    }
+                    let at = self.new_position.saturating_sub(1);
+                    let cell =
+                        egui::Rect::from_min_size(inner.min + egui::vec2((at % cols) as f32 * cw, (at / cols) as f32 * ch), egui::vec2(cw, ch));
+                    if at < cols * rows {
+                        ui.painter().rect_stroke(
+                            cell.shrink(2.0),
+                            2.0,
+                            egui::Stroke::new(3.0, egui::Color32::from_rgb(0, 140, 255)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                });
+                if let Some(p) = picked {
+                    self.new_position = p;
+                    self.edit_open = true;
+                }
             }
             View::Overview => {
                 // A few pictures a frame, so the window stays responsive with many sheets.
@@ -582,5 +635,13 @@ mod tests {
         app.draft.edits.push(Edit { side: "front".into(), sheet: Some(1), position: 2, action: "empty".into(), page: 1 });
         app.refresh();
         assert!(app.problem.is_none() && app.sheets.is_some(), "{:?}", app.problem);
+    }
+
+    #[test]
+    fn a_booklet_of_ten_pages_is_made_up_to_a_whole_number_of_sheets() {
+        let mut app = app_with(10);
+        app.refresh();
+        assert!(app.problem.is_none(), "{:?}", app.problem);
+        assert_eq!(app.sheets.as_ref().map(|s| s.count), Some(6), "ten pages need twelve places, three sheets, six sides");
     }
 }
