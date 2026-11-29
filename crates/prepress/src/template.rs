@@ -49,6 +49,10 @@ pub struct Template {
     pub bleed: f64,
     pub creep: f64,
     pub margin: f64,
+    /// Where the block of pages sits inside the margins: across then down, each 0 to 1 (0.5 = centred).
+    pub align: (f64, f64),
+    /// Turn every page half way round.
+    pub turn_all: bool,
 }
 
 fn n(j: &J, path: &[&str]) -> Option<f64> {
@@ -144,6 +148,12 @@ impl Template {
             bleed: n(&j, &["bleed", "size"]).unwrap_or(0.0),
             creep: n(&j, &["creep", "per_sheet"]).unwrap_or(0.0),
             margin: n(&j, &["sheet", "margin"]).unwrap_or(10.0),
+            align: match layout.get("align").and_then(J::arr) {
+                Some([h, v]) => (h.num().ok_or("layout.align")?.clamp(0.0, 1.0), v.num().ok_or("layout.align")?.clamp(0.0, 1.0)),
+                Some(_) => return Err("layout.align must be [across, down]".into()),
+                None => (0.5, 0.5),
+            },
+            turn_all: layout.get("turn_all").and_then(J::bool).unwrap_or(false),
         })
     }
 

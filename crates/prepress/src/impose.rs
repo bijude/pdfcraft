@@ -148,7 +148,9 @@ struct Job<'a> {
 /// The content stream and the page indices it draws, for one side.
 fn side_content(job: &Job<'_>, side: &SideSpec, side_flip: &[bool]) -> (String, BTreeSet<usize>) {
     let t = job.t;
-    let mut cells = place_grid(t.sheet_w, t.sheet_h, job.cell_mm.0, job.cell_mm.1, job.cols, job.rows, job.gutter);
+    // A booklet keeps its pages either side of the fold, so it is always centred.
+    let align = if t.kind == Kind::SaddleStitch { (0.5, 0.5) } else { t.align };
+    let mut cells = place_grid((t.sheet_w, t.sheet_h), job.cell_mm, (job.cols, job.rows), job.gutter, t.margin, align);
     if t.kind == Kind::SaddleStitch {
         let shift = creep_shift(side.sheet, job.total_sheets, t.creep);
         if let [left, right] = cells.as_mut_slice() {
@@ -163,7 +165,7 @@ fn side_content(job: &Job<'_>, side: &SideSpec, side_flip: &[bool]) -> (String, 
         let idx = (*pg as usize).saturating_sub(1);
         let Some(inv) = job.to_display.get(idx) else { continue };
         used.insert(idx);
-        let [a, b, cc, d, e, f] = cell_matrix(*r, job.rotated, *flip);
+        let [a, b, cc, d, e, f] = cell_matrix(*r, job.rotated, *flip != t.turn_all);
         let [ua, ub, uc, ud, ue, uf] = inv.0;
         c.push_str(&format!(
             "q {} {} {} {} {} {} cm {} {} {} {} {} {} cm /P{idx} Do Q\n",

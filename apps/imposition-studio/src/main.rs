@@ -350,6 +350,28 @@ impl App {
             });
         });
         ui.add_space(6.0);
+        look::caption(ui, "Where the pages sit on the sheet");
+        ui.add_enabled_ui(d.layout != "saddle_stitch", |ui| {
+            egui::Grid::new("align").spacing([6.0, 6.0]).show(ui, |ui| {
+                for v in 0..3u8 {
+                    for h in 0..3u8 {
+                        let name = ["top", "middle", "bottom"][usize::from(v)];
+                        let side = ["left", "centre", "right"][usize::from(h)];
+                        let on = d.align_h == h && d.align_v == v;
+                        let r = look::choice(ui, on, "", 44.0).on_hover_text(format!("{name} {side}"));
+                        if r.clicked() {
+                            (d.align_h, d.align_v) = (h, v);
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+        if d.layout == "saddle_stitch" {
+            look::caption(ui, "A booklet is always centred on the fold.");
+        }
+        ui.checkbox(&mut d.turn_all, "Turn every page upside down");
+        ui.add_space(6.0);
         ui.checkbox(&mut d.auto_gutter, "Work out the gap between pages");
         ui.add_enabled_ui(!d.auto_gutter, |ui| length(ui, "Gap", &mut d.gutter, self.inches, 0.0..=200.0));
         ui.add_enabled_ui(d.layout == "saddle_stitch", |ui| length(ui, "Creep per sheet", &mut d.creep, self.inches, 0.0..=10.0));
