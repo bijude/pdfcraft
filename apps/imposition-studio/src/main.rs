@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use draft::{CROPS, Draft, LAYOUTS, PAPERS};
+use draft::{CROPS, Draft, Edit, LAYOUTS, PAPERS};
 use egui::{ColorImage, TextureHandle, TextureOptions};
 use pdfcraft_engine::{DocId, Session, export};
 
@@ -47,7 +47,16 @@ struct App {
     /// What went wrong, in words, shown in place of the preview.
     problem: Option<String>,
     /// The settings the sheets were last made with, so they are only remade when changed.
-    made_with: Option<Draft>,
+    made_with: Option<(Draft, String, bool)>,
+    /// Which pages go on the sheets: blank for all, or like 7,8,10-12.
+    range: String,
+    reverse: bool,
+    range_problem: Option<String>,
+    /// The change being set up in the "One sheet" view.
+    new_position: u32,
+    new_action: String,
+    new_page: u32,
+    all_sheets: bool,
     view: View,
     shown: usize,
     /// 0 = fit the window; otherwise a multiple of the fitted size.
@@ -66,6 +75,13 @@ impl App {
             sheets: None,
             problem: None,
             made_with: None,
+            range: String::new(),
+            reverse: false,
+            range_problem: None,
+            new_position: 1,
+            new_action: "empty".into(),
+            new_page: 1,
+            all_sheets: false,
             view: View::Overview,
             shown: 0,
             zoom: 0.0,
@@ -103,18 +119,39 @@ impl App {
     /// Makes the sheets again when the settings or the file have changed.
     fn refresh(&mut self) {
         let Some(source) = &self.source else { return };
-        if self.made_with.as_ref() == Some(&self.draft) {
+        let key = (self.draft.clone(), self.range.clone(), self.reverse);
+        if self.made_with.as_ref() == Some(&key) {
             return;
         }
-        self.made_with = Some(self.draft.clone());
+        self.made_with = Some(key);
+        let name = source.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let pages = match draft::pages_to_impose(&self.range, source.pages, self.reverse) {
+            Ok(p) => p,
+            Err(e) => {
+                // Keep the sheets already made; say what is wrong with the range.
+                self.range_problem = Some(e);
+                return;
+            }
+        };
+        self.range_problem = None;
         self.big = None;
         self.thumbs.clear();
-        let name = source.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let all_in_order = pages.len() == source.pages && pages.iter().enumerate().all(|(i, &p)| i == p);
         let mut work = Session::new();
         let made = work.open(name, None, source.bytes.clone(), None).map_err(|e| e.to_string()).and_then(|id| {
-            let sheets = work.impose_pdf(id, &self.draft.template_json()).map_err(|e| e.to_string());
+            let result = (|| {
+                let bytes = if all_in_order { None } else { Some(work.extract(id, &pages).map_err(|e| e.to_string())?) };
+                match bytes {
+                    None => work.impose_pdf(id, &self.draft.template_json()).map_err(|e| e.to_string()),
+                    Some(bytes) => {
+                        let mut part = Session::new();
+                        let pid = part.open("pages.pdf", None, bytes, None).map_err(|e| e.to_string())?;
+                        part.impose_pdf(pid, &self.draft.template_json()).map_err(|e| e.to_string())
+                    }
+                }
+            })();
             work.close(id);
-            sheets
+            result
         });
         let opened = made.and_then(|bytes| {
             let shared = Arc::new(bytes.clone());
@@ -185,6 +222,55 @@ impl App {
         Some(ctx.load_texture(name, picture, TextureOptions::LINEAR))
     }
 
+    /// Changes to single positions of the layout: empty, another page, or upside down.
+    fn edit_panel(&mut self, ui: &mut egui::Ui) {
+        let side = if self.shown.is_multiple_of(2) { "front" } else { "back" };
+        let sheet = (self.shown / 2 + 1) as u32;
+        egui::CollapsingHeader::new(format!("Change a position (sheet {sheet}, {side})")).default_open(false).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Position (numbered from the left, then down)");
+                ui.add(egui::DragValue::new(&mut self.new_position).range(1..=99));
+            });
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.new_action, "empty".into(), "Leave empty");
+                ui.selectable_value(&mut self.new_action, "page".into(), "Show page");
+                ui.selectable_value(&mut self.new_action, "rotate180".into(), "Turn upside down");
+            });
+            if self.new_action == "page" {
+                ui.horizontal(|ui| {
+                    ui.label("Page");
+                    ui.add(egui::DragValue::new(&mut self.new_page).range(1..=9999));
+                });
+            }
+            ui.checkbox(&mut self.all_sheets, "Do this on every sheet, not only this one");
+            if ui.button("Add this change").clicked() {
+                self.draft.edits.push(Edit {
+                    side: side.into(),
+                    sheet: if self.all_sheets { None } else { Some(sheet) },
+                    position: self.new_position,
+                    action: self.new_action.clone(),
+                    page: self.new_page,
+                });
+            }
+            let mut remove = None;
+            for (i, e) in self.draft.edits.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui.small_button("Remove").clicked() {
+                        remove = Some(i);
+                    }
+                    ui.label(e.describe());
+                });
+            }
+            if let Some(i) = remove {
+                self.draft.edits.remove(i);
+            }
+            if !self.draft.edits.is_empty() && ui.button("Go back to the preset (remove all changes)").clicked() {
+                self.draft.edits.clear();
+            }
+        });
+        ui.separator();
+    }
+
     fn preview(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if let Some(problem) = &self.problem {
@@ -222,6 +308,9 @@ impl App {
             }
         });
         ui.separator();
+        if self.view == View::Single {
+            self.edit_panel(ui);
+        }
         match self.view {
             View::Single => {
                 if self.big.as_ref().is_none_or(|(n, _)| *n != self.shown) {
@@ -261,7 +350,7 @@ impl App {
                                             ui.spinner();
                                         }
                                     }
-                                    ui.label(if n % 2 == 0 { format!("{} · front", n / 2 + 1) } else { format!("{} · back", n / 2 + 1) });
+                                    ui.label(if n.is_multiple_of(2) { format!("{} · front", n / 2 + 1) } else { format!("{} · back", n / 2 + 1) });
                                 });
                             }
                         });
@@ -374,6 +463,16 @@ impl eframe::App for App {
                 };
                 ui.label(&self.status);
                 ui.separator();
+                ui.strong("Pages");
+                ui.horizontal(|ui| {
+                    ui.label("Range");
+                    ui.add(egui::TextEdit::singleline(&mut self.range).hint_text("all, or e.g. 1-8, 11").desired_width(150.0));
+                });
+                ui.checkbox(&mut self.reverse, "Reverse the order");
+                if let Some(problem) = &self.range_problem {
+                    ui.colored_label(ui.visuals().error_fg_color, problem);
+                }
+                ui.separator();
                 ui.strong("Presets");
                 egui::ComboBox::from_label("Start from").selected_text("Choose…").show_ui(ui, |ui| {
                     for (name, d) in draft::presets() {
@@ -427,4 +526,61 @@ fn main() -> eframe::Result {
             Ok(Box::new(app))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A blank A4 document of `pages` pages.
+    fn pdf(pages: usize) -> Vec<u8> {
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        let mut obj = |out: &mut Vec<u8>, body: String| {
+            offsets.push(out.len());
+            out.extend(format!("{} 0 obj\n{body}\nendobj\n", offsets.len()).bytes());
+        };
+        obj(&mut out, "<< /Type /Catalog /Pages 2 0 R >>".into());
+        let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", 3 + i)).collect();
+        obj(&mut out, format!("<< /Type /Pages /Kids [{}] /Count {pages} /MediaBox [0 0 595 842] >>", kids.join(" ")));
+        for _ in 0..pages {
+            obj(&mut out, "<< /Type /Page /Parent 2 0 R >>".into());
+        }
+        let xref = out.len();
+        out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).bytes());
+        for o in &offsets {
+            out.extend(format!("{o:010} 00000 n \n").bytes());
+        }
+        out.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", offsets.len() + 1).bytes());
+        out
+    }
+
+    fn app_with(pages: usize) -> App {
+        let mut app = App::new(Remembered::default());
+        app.source = Some(Source { path: PathBuf::from("test.pdf"), bytes: Arc::new(pdf(pages)), pages });
+        app
+    }
+
+    #[test]
+    fn a_page_range_shortens_the_job_and_a_bad_one_keeps_the_last_sheets() {
+        let mut app = app_with(12);
+        app.refresh();
+        let all = app.sheets.as_ref().map(|s| s.count);
+        app.range = "1-8".into();
+        app.refresh();
+        let some = app.sheets.as_ref().map(|s| s.count);
+        assert!(some < all, "{some:?} vs {all:?}");
+        app.range = "1-99".into();
+        app.refresh();
+        assert!(app.range_problem.is_some());
+        assert_eq!(app.sheets.as_ref().map(|s| s.count), some, "the sheets already made stay");
+    }
+
+    #[test]
+    fn a_change_to_a_position_does_not_break_the_sheets() {
+        let mut app = app_with(8);
+        app.draft.edits.push(Edit { side: "front".into(), sheet: Some(1), position: 2, action: "empty".into(), page: 1 });
+        app.refresh();
+        assert!(app.problem.is_none() && app.sheets.is_some(), "{:?}", app.problem);
+    }
 }

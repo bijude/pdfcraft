@@ -43,6 +43,32 @@ pub fn paper_name(w: f64, h: f64) -> &'static str {
     PAPERS.iter().find(|(_, pw, ph)| (pw - w).abs() < 0.5 && (ph - h).abs() < 0.5).map_or("Custom", |p| p.0)
 }
 
+/// A change to one position of the layout: leave it empty, put another page there, or turn it half way round.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Edit {
+    /// "front" or "back".
+    pub side: String,
+    /// The sheet it applies to (1 = first), or every sheet.
+    pub sheet: Option<u32>,
+    /// The position, from 1.
+    pub position: u32,
+    /// "empty", "rotate180" or "page".
+    pub action: String,
+    pub page: u32,
+}
+
+impl Edit {
+    pub fn describe(&self) -> String {
+        let which = self.sheet.map_or("Every sheet".to_string(), |n| format!("Sheet {n}"));
+        let what = match self.action.as_str() {
+            "empty" => "left empty".to_string(),
+            "rotate180" => "turned upside down".to_string(),
+            _ => format!("shows page {}", self.page),
+        };
+        format!("{which}, {}, position {}: {what}", self.side, self.position)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Draft {
@@ -60,6 +86,7 @@ pub struct Draft {
     pub fold: bool,
     pub creep: f64,
     pub bleed: f64,
+    pub edits: Vec<Edit>,
 }
 
 impl Default for Draft {
@@ -80,11 +107,49 @@ impl Default for Draft {
             fold: true,
             creep: 0.0,
             bleed: 0.0,
+            edits: Vec::new(),
         }
     }
 }
 
+/// The pages to impose, from the text in the range field (blank = all), counted from 0; the pages of a range
+/// like `7,8,10-12` come in the order written, and `reverse` turns the whole list round.
+pub fn pages_to_impose(text: &str, total: usize, reverse: bool) -> Result<Vec<usize>, String> {
+    let mut pages = Vec::new();
+    if text.trim().is_empty() {
+        pages.extend(0..total);
+    }
+    for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let number = |t: &str| {
+            t.trim().parse::<usize>().ok().filter(|n| (1..=total).contains(n)).ok_or(format!("\"{}\" is not a page between 1 and {total}", t.trim()))
+        };
+        match part.split_once('-') {
+            Some((a, b)) => {
+                let (a, b) = (number(a)?, number(b)?);
+                if a > b {
+                    return Err(format!("\"{part}\" runs backwards"));
+                }
+                pages.extend(a - 1..b);
+            }
+            None => pages.push(number(part)? - 1),
+        }
+    }
+    if reverse {
+        pages.reverse();
+    }
+    Ok(pages)
+}
+
 impl Draft {
+    /// How many positions one side of a sheet has, when that is fixed.
+    fn positions(&self) -> u32 {
+        match self.layout.as_str() {
+            "saddle_stitch" => 2,
+            "step_repeat" => u32::MAX,
+            _ => self.cols * self.rows,
+        }
+    }
+
     /// The prepress template (JSON, millimetres) these settings describe.
     pub fn template_json(&self) -> String {
         let booklet = self.layout == "saddle_stitch";
@@ -96,6 +161,17 @@ impl Draft {
             "marks": { "crop": self.crop, "offset": self.crop_offset, "length": self.crop_length, "fold": booklet && self.fold },
             "bleed": { "size": self.bleed },
             "creep": { "per_sheet": if booklet { self.creep } else { 0.0 } },
+            "overrides": self.edits.iter().filter(|e| e.position >= 1 && e.position <= self.positions()).map(|e| {
+                let mut o = json!({ "side": e.side, "cell": e.position - 1, "page": match e.action.as_str() {
+                    "empty" => json!("empty"),
+                    "rotate180" => json!("rotate180"),
+                    _ => json!(e.page.max(1)),
+                } });
+                if let Some(sheet) = e.sheet {
+                    o["sheet"] = json!(sheet);
+                }
+                o
+            }).collect::<Vec<_>>(),
         })
         .to_string()
     }
@@ -136,6 +212,23 @@ mod tests {
         assert_eq!(back.ok(), Some(d));
         let partial: Result<Draft, _> = serde_json::from_str(r#"{"layout":"sequential"}"#);
         assert_eq!(partial.map(|d| d.sheet_w).ok(), Some(Draft::default().sheet_w));
+    }
+
+    #[test]
+    fn page_ranges_follow_what_is_written() {
+        assert_eq!(pages_to_impose("", 4, false), Ok(vec![0, 1, 2, 3]));
+        assert_eq!(pages_to_impose("", 4, true), Ok(vec![3, 2, 1, 0]));
+        assert_eq!(pages_to_impose("7,8, 10-12", 12, false), Ok(vec![6, 7, 9, 10, 11]));
+        assert!(pages_to_impose("0", 4, false).is_err() && pages_to_impose("5", 4, false).is_err() && pages_to_impose("3-2", 4, false).is_err());
+    }
+
+    #[test]
+    fn changes_to_positions_reach_the_template_and_stale_ones_are_dropped() {
+        let edit = |position, action: &str| Edit { side: "front".into(), sheet: Some(1), position, action: action.into(), page: 7 };
+        let d = Draft { edits: vec![edit(1, "empty"), edit(2, "page"), edit(3, "rotate180")], ..Draft::default() };
+        // A booklet has two positions, so the third is dropped rather than refused.
+        assert_eq!(parse(&d)["overrides"].as_array().map(Vec::len), Some(2));
+        assert!(pdfcraft_prepress::template::Template::from_json(&d.template_json()).is_ok());
     }
 
     #[test]
