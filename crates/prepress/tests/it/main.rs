@@ -135,6 +135,52 @@ fn pages_of_different_sizes_are_refused_unless_asked_for() {
     assert_eq!(out[0], vec![1, 2]);
 }
 
+/// One A4 page carrying a note whose appearance is a filled square.
+fn page_with_a_note() -> Vec<u8> {
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    let mut obj = |out: &mut Vec<u8>, body: &str| {
+        offsets.push(out.len());
+        out.extend(format!("{} 0 obj\n{body}\nendobj\n", offsets.len()).bytes());
+    };
+    obj(&mut out, "<< /Type /Catalog /Pages 2 0 R >>");
+    obj(&mut out, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    obj(&mut out, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << >> /Contents 4 0 R /Annots [5 0 R] >>");
+    obj(&mut out, "<< /Length 0 >>\nstream\n\nendstream");
+    obj(&mut out, "<< /Type /Annot /Subtype /Square /Rect [100 100 200 200] /AP << /N 6 0 R >> >>");
+    let ap = "0 0 1 rg 0 0 10 10 re f";
+    obj(&mut out, &format!("<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length {} >>\nstream\n{ap}\nendstream", ap.len()));
+    let xref = out.len();
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).bytes());
+    for o in &offsets {
+        out.extend(format!("{o:010} 00000 n \n").bytes());
+    }
+    out.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", offsets.len() + 1).bytes());
+    out
+}
+
+#[test]
+fn comments_and_form_fields_are_drawn_on_the_sheet_only_when_kept() {
+    let src = Document::open(Arc::new(page_with_a_note())).expect("source opens");
+    let json = |mode: &str| {
+        format!(r#"{{"version":1,"sheet":{{"size":[450,320]}},"layout":{{"kind":"sequential","cols":2,"rows":1,"annotations":"{mode}"}}}}"#)
+    };
+    let page_text = |mode: &str| {
+        let out = Document::open(Arc::new(impose(&src, &template(&json(mode))).expect("imposes"))).expect("opens");
+        // The sheet draws the source page as the form /P0; read what that form draws.
+        let sheet = pdfcraft_model::pages(&out).into_iter().next().expect("a sheet");
+        let res = sheet.dict.get(b"Resources").and_then(|r| r.as_dict().cloned()).expect("resources");
+        let xo = res.get(b"XObject").and_then(|x| x.as_dict().cloned()).expect("xobjects");
+        let form = xo.get(b"P0").and_then(pdfcraft_cos::Object::as_ref).expect("form");
+        match &*out.get(form) {
+            pdfcraft_cos::Object::Stream(s) => String::from_utf8_lossy(&s.decoded().expect("decodes")).into_owned(),
+            _ => String::new(),
+        }
+    };
+    assert!(page_text("keep").contains("/An0 Do"), "the note is drawn inside the page's form");
+    assert!(!page_text("discard").contains("/An0 Do"));
+}
+
 #[test]
 fn the_gap_down_is_kept_apart_from_the_gap_across() {
     let t = template(

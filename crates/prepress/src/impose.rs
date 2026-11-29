@@ -94,8 +94,60 @@ fn apply_overrides(sides: &mut [SideSpec], t: &Template, pages: u32) -> Result<(
     Ok(())
 }
 
+/// The appearance of each visible comment and form field on `page`: the content that draws them on the page's
+/// own coordinates, and the names and objects of the appearances it uses.
+fn annotation_forms(doc: &Document, page: &pdfcraft_model::Page) -> (String, Vec<(Vec<u8>, ObjRef)>) {
+    let mut drawn = String::new();
+    let mut forms = Vec::new();
+    let list = page.dict.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().cloned()).unwrap_or_default();
+    for a in list {
+        let Some(annot) = doc.resolve(&a).as_dict().cloned() else { continue };
+        let flags = annot.int(b"F").unwrap_or(0);
+        // Hidden (bit 2) or not to be shown on screen (bit 6); pop-up windows have no appearance of their own.
+        if flags & 2 != 0 || flags & 32 != 0 || annot.name(b"Subtype") == Some(b"Popup") {
+            continue;
+        }
+        let Some(normal) = annot.get(b"AP").map(|v| doc.resolve(v)).and_then(|v| v.as_dict().and_then(|ap| ap.get(b"N").cloned())) else { continue };
+        let form_ref = match &*doc.resolve(&normal) {
+            Object::Dict(states) => {
+                let state = annot.name(b"AS").unwrap_or_default();
+                states.get(state).and_then(Object::as_ref)
+            }
+            _ => normal.as_ref(),
+        };
+        let Some(form_ref) = form_ref else { continue };
+        let Object::Stream(s) = &*doc.get(form_ref) else { continue };
+        let numbers = |v: Option<&Object>| -> Option<Vec<f64>> {
+            let v = v.map(|v| doc.resolve(v))?;
+            v.as_array()?.iter().map(|o| doc.resolve(o).as_f64()).collect()
+        };
+        let (Some(rect), Some(bbox)) = (numbers(annot.get(b"Rect")), numbers(s.dict.get(b"BBox"))) else { continue };
+        let matrix = numbers(s.dict.get(b"Matrix")).filter(|m| m.len() == 6).unwrap_or_else(|| vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        if rect.len() != 4 || bbox.len() != 4 {
+            continue;
+        }
+        // The appearance's box after its own matrix, then stretched onto the annotation's rectangle.
+        let corners = [(bbox[0], bbox[1]), (bbox[2], bbox[1]), (bbox[0], bbox[3]), (bbox[2], bbox[3])];
+        let moved: Vec<(f64, f64)> =
+            corners.iter().map(|(x, y)| (matrix[0] * x + matrix[2] * y + matrix[4], matrix[1] * x + matrix[3] * y + matrix[5])).collect();
+        let lo = |f: fn(&(f64, f64)) -> f64| moved.iter().map(f).fold(f64::INFINITY, f64::min);
+        let hi = |f: fn(&(f64, f64)) -> f64| moved.iter().map(f).fold(f64::NEG_INFINITY, f64::max);
+        let (bx0, by0, bx1, by1) = (lo(|p| p.0), lo(|p| p.1), hi(|p| p.0), hi(|p| p.1));
+        let (rx0, ry0) = (rect[0].min(rect[2]), rect[1].min(rect[3]));
+        let (rw, rh) = ((rect[0] - rect[2]).abs(), (rect[1] - rect[3]).abs());
+        if bx1 - bx0 <= 0.0 || by1 - by0 <= 0.0 {
+            continue;
+        }
+        let (sx, sy) = (rw / (bx1 - bx0), rh / (by1 - by0));
+        let name = format!("An{}", forms.len());
+        drawn.push_str(&format!("q {} 0 0 {} {} {} cm /{name} Do Q\n", n(sx), n(sy), n(rx0 - bx0 * sx), n(ry0 - by0 * sy)));
+        forms.push((name.into_bytes(), form_ref));
+    }
+    (drawn, forms)
+}
+
 /// The form for one source page: its content wrapped in q/Q, BBox = crop box, own Resources shared by reference.
-fn page_form(doc: &mut Document, page: &pdfcraft_model::Page, number: usize) -> Result<ObjRef, PrepressError> {
+fn page_form(doc: &mut Document, page: &pdfcraft_model::Page, number: usize, keep_annotations: bool) -> Result<ObjRef, PrepressError> {
     let mut body = Vec::new();
     if let Some(contents) = page.dict.get(b"Contents") {
         let mut budget = DecodeBudget::page();
@@ -113,12 +165,26 @@ fn page_form(doc: &mut Document, page: &pdfcraft_model::Page, number: usize) -> 
     let mut wrapped = b"q\n".to_vec();
     wrapped.extend_from_slice(&body);
     wrapped.extend_from_slice(b"\nQ\n");
+    let mut resources = page.dict.get(b"Resources").cloned().unwrap_or_else(|| Object::Dict(Dict::new()));
+    if keep_annotations {
+        let (drawn, forms) = annotation_forms(doc, page);
+        if !forms.is_empty() {
+            let mut res = doc.resolve(&resources).as_dict().cloned().unwrap_or_default();
+            let mut xo = res.get(b"XObject").map(|x| doc.resolve(x)).and_then(|x| x.as_dict().cloned()).unwrap_or_default();
+            for (name, r) in forms {
+                xo.set(name, Object::Ref(r));
+            }
+            res.set(b"XObject".to_vec(), Object::Dict(xo));
+            resources = Object::Dict(res);
+            wrapped.extend_from_slice(drawn.as_bytes());
+        }
+    }
     let crop = page.crop(doc);
     let mut d = Dict::new();
     d.set(b"Type".to_vec(), Object::name("XObject"));
     d.set(b"Subtype".to_vec(), Object::name("Form"));
     d.set(b"BBox".to_vec(), Object::Array(crop.iter().map(|v| Object::Real(*v)).collect()));
-    d.set(b"Resources".to_vec(), page.dict.get(b"Resources").cloned().unwrap_or_else(|| Object::Dict(Dict::new())));
+    d.set(b"Resources".to_vec(), resources);
     if let Some(g) = page.dict.get(b"Group") {
         d.set(b"Group".to_vec(), g.clone());
     }
@@ -286,7 +352,7 @@ pub fn impose(src: &Document, t: &Template) -> Result<Vec<u8>, PrepressError> {
     let mut doc = src.clone();
     let mut forms = Vec::with_capacity(pages.len());
     for (i, p) in pages.iter().enumerate() {
-        forms.push(page_form(&mut doc, p, i + 1)?);
+        forms.push(page_form(&mut doc, p, i + 1, t.keep_annotations)?);
     }
     let to_display: Vec<Matrix> = pages.iter().map(|p| Matrix(p.view_matrix(src)).invert().unwrap_or_default()).collect();
     let cell_mm = if rotated { (ph, pw) } else { (pw, ph) };

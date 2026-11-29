@@ -441,6 +441,7 @@ impl App {
         look::caption(ui, "Which pages (blank for all, or like 7,8,10-12)");
         ui.add(egui::TextEdit::singleline(&mut self.range).hint_text("all").desired_width(ui.available_width()));
         ui.checkbox(&mut self.reverse, "Reverse the order");
+        ui.checkbox(&mut self.draft.keep_annotations, "Print comments and form fields");
         ui.add_space(6.0);
         look::caption(ui, "If the pages are not all one size");
         for (key, name) in [("scale", "Shrink each to fit its place"), ("centre", "Centre each at its own size"), ("refuse", "Stop and tell me")] {

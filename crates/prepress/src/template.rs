@@ -83,6 +83,8 @@ pub struct Template {
     /// Turn every page half way round.
     pub turn_all: bool,
     pub mixed: Mixed,
+    /// Draw the pages' comments and form fields on the sheets (true) or leave them out.
+    pub keep_annotations: bool,
 }
 
 fn n(j: &J, path: &[&str]) -> Option<f64> {
@@ -213,6 +215,11 @@ impl Template {
                 None => (0.5, 0.5),
             },
             turn_all: layout.get("turn_all").and_then(J::bool).unwrap_or(false),
+            keep_annotations: match layout.get("annotations").and_then(J::str) {
+                None | Some("discard") => false,
+                Some("keep") => true,
+                Some(o) => return Err(format!("unknown annotations mode {o}")),
+            },
             mixed: match layout.get("mixed_sizes").and_then(J::str) {
                 None | Some("refuse") => Mixed::Refuse,
                 Some("centre") => Mixed::Centre,

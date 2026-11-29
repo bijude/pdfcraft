@@ -146,6 +146,8 @@ pub struct Draft {
     pub turn_all: bool,
     /// When pages differ in size: "refuse", "centre" or "scale" (shrink to fit).
     pub mixed_sizes: String,
+    /// Draw the pages' comments and form fields on the sheets.
+    pub keep_annotations: bool,
     pub edits: Vec<Edit>,
     /// Text stuck onto pages or sheets.
     pub stuck: Vec<Stuck>,
@@ -179,6 +181,7 @@ impl Default for Draft {
             align_v: 1,
             turn_all: false,
             mixed_sizes: "scale".into(),
+            keep_annotations: true,
             edits: Vec::new(),
             stuck: Vec::new(),
         }
@@ -229,7 +232,7 @@ impl Draft {
         json!({
             "version": 1,
             "sheet": { "size": [self.sheet_w, self.sheet_h], "margin": self.margin },
-            "layout": { "kind": self.layout, "cols": self.cols, "rows": self.rows, "align": [f64::from(self.align_h.min(2)) / 2.0, f64::from(self.align_v.min(2)) / 2.0], "turn_all": self.turn_all, "mixed_sizes": self.mixed_sizes, "section_pages": if booklet && self.section_pages >= 4 { json!(self.section_pages / 4 * 4) } else { serde_json::Value::Null } },
+            "layout": { "kind": self.layout, "cols": self.cols, "rows": self.rows, "align": [f64::from(self.align_h.min(2)) / 2.0, f64::from(self.align_v.min(2)) / 2.0], "turn_all": self.turn_all, "mixed_sizes": self.mixed_sizes, "annotations": if self.keep_annotations { "keep" } else { "discard" }, "section_pages": if booklet && self.section_pages >= 4 { json!(self.section_pages / 4 * 4) } else { serde_json::Value::Null } },
             "gutter": if self.auto_gutter { json!("auto") } else { json!(self.gutter) },
             "elements": self.stuck.iter().filter(|s| !s.text.is_empty()).map(|s| json!({
                 "text": s.text,
