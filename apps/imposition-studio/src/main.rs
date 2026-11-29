@@ -2,6 +2,7 @@
 //! Imposition Studio: open a PDF, choose how it lies on the press sheet, look at the sheets, save them.
 
 mod draft;
+mod hot;
 mod look;
 
 use std::collections::HashMap;
@@ -54,6 +55,10 @@ enum Tab {
 struct Remembered {
     draft: Draft,
     inches: bool,
+    #[serde(default)]
+    watch_in: Option<PathBuf>,
+    #[serde(default)]
+    watch_out: Option<PathBuf>,
 }
 
 struct App {
@@ -87,6 +92,12 @@ struct App {
     big: Option<(usize, TextureHandle)>,
     thumbs: HashMap<usize, TextureHandle>,
     status: String,
+    /// The watched folder: where files arrive, where the sheets go, whether it is on, and what it did lately.
+    watch_in: Option<PathBuf>,
+    watch_out: Option<PathBuf>,
+    watching: bool,
+    watch_said: Vec<String>,
+    watch_last: std::time::Instant,
 }
 
 impl App {
@@ -114,7 +125,29 @@ impl App {
             big: None,
             thumbs: HashMap::new(),
             status: String::new(),
+            watch_in: saved.watch_in,
+            watch_out: saved.watch_out,
+            watching: false,
+            watch_said: Vec::new(),
+            watch_last: std::time::Instant::now(),
         }
+    }
+
+    /// Looks at the watched folder every couple of seconds while it is on.
+    fn watch_step(&mut self, ctx: &egui::Context) {
+        if !self.watching {
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs(2));
+        if self.watch_last.elapsed() < std::time::Duration::from_secs(2) {
+            return;
+        }
+        self.watch_last = std::time::Instant::now();
+        let (Some(incoming), Some(finished)) = (self.watch_in.clone(), self.watch_out.clone()) else { return };
+        let said = hot::process_folder(&incoming, &finished, &self.draft.template_json(), std::time::Duration::from_secs(2));
+        self.watch_said.extend(said);
+        let keep = self.watch_said.len().saturating_sub(8);
+        self.watch_said.drain(..keep);
     }
 
     fn open(&mut self) {
@@ -555,6 +588,34 @@ impl App {
         if look::primary(ui, self.sheets.is_some(), "Export imposed PDF…").clicked() {
             self.save();
         }
+        ui.add_space(8.0);
+        look::caption(ui, "Watched folder: files that arrive are imposed with these settings");
+        let same = self.watch_in.is_some() && self.watch_in == self.watch_out;
+        for (label, slot) in [("Incoming folder…", 0), ("Finished folder…", 1)] {
+            if look::quiet(ui, !self.watching, label).clicked()
+                && let Some(dir) = rfd::FileDialog::new().pick_folder()
+            {
+                if slot == 0 {
+                    self.watch_in = Some(dir);
+                } else {
+                    self.watch_out = Some(dir);
+                }
+            }
+            let shown = if slot == 0 { &self.watch_in } else { &self.watch_out };
+            look::caption(ui, &shown.as_ref().map_or_else(|| "Not chosen".to_owned(), |p| p.display().to_string()));
+        }
+        if same {
+            look::caption(ui, "The two folders must be different.");
+            self.watching = false;
+        }
+        let ready = self.watch_in.is_some() && self.watch_out.is_some() && !same;
+        ui.add_enabled_ui(ready, |ui| ui.checkbox(&mut self.watching, "Watching"));
+        if self.watching {
+            look::caption(ui, "Done files move to Done inside the incoming folder; ones that fail move to Problems with a note.");
+        }
+        for line in self.watch_said.iter().rev() {
+            look::caption(ui, line);
+        }
         if let Some(source) = &self.source {
             ui.add_space(8.0);
             look::caption(ui, "Print standard declared by the file");
@@ -934,6 +995,7 @@ impl eframe::App for App {
             self.load(path);
         }
         self.refresh();
+        self.watch_step(ui.ctx());
         if self.starting && self.source.is_none() {
             self.quick_start(ui);
             return;
@@ -948,7 +1010,12 @@ impl eframe::App for App {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        if let Ok(text) = serde_json::to_string(&Remembered { draft: self.draft.clone(), inches: self.inches }) {
+        if let Ok(text) = serde_json::to_string(&Remembered {
+            draft: self.draft.clone(),
+            inches: self.inches,
+            watch_in: self.watch_in.clone(),
+            watch_out: self.watch_out.clone(),
+        }) {
             storage.set_string("settings", text);
         }
     }
