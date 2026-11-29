@@ -2,13 +2,15 @@
 //! Imposition Studio: open a PDF, choose how it lies on the press sheet, look at the sheets, save them.
 
 mod draft;
+mod look;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use draft::{CROPS, Draft, Edit, LAYOUTS, PAPERS};
-use egui::{ColorImage, TextureHandle, TextureOptions};
+use egui::{ColorImage, RichText, TextureHandle, TextureOptions};
+use look::{ACCENT, MARKS, MUTED, SOFT};
 use pdfcraft_engine::{DocId, Session, export};
 
 /// A PDF that is open: where it came from and its bytes.
@@ -32,6 +34,17 @@ enum View {
     Single,
 }
 
+/// The sections of the settings, in the rail on the left.
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Layout,
+    Sheet,
+    Pages,
+    Marks,
+    Elements,
+    Output,
+}
+
 /// What is remembered between runs.
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct Remembered {
@@ -52,14 +65,18 @@ struct App {
     range: String,
     reverse: bool,
     range_problem: Option<String>,
-    /// The change being set up in the "One sheet" view.
+    /// How many pages the job has after the range.
+    job_pages: usize,
+    /// The change being set up on the Pages tab.
     new_position: u32,
     new_action: String,
     new_page: u32,
     all_sheets: bool,
-    /// Set when a click on the picture chose a position, so the change panel opens.
-    edit_open: bool,
+    tab: Tab,
+    /// Whether the start screen is still showing.
+    starting: bool,
     view: View,
+    /// The side of the sheets being looked at, counted from 0 (front of sheet 1, back of sheet 1, ...).
     shown: usize,
     /// 0 = fit the window; otherwise a multiple of the fitted size.
     zoom: f32,
@@ -80,12 +97,14 @@ impl App {
             range: String::new(),
             reverse: false,
             range_problem: None,
+            job_pages: 0,
             new_position: 1,
             new_action: "empty".into(),
             new_page: 1,
             all_sheets: false,
-            edit_open: false,
-            view: View::Overview,
+            tab: Tab::Layout,
+            starting: true,
+            view: View::Single,
             shown: 0,
             zoom: 0.0,
             big: None,
@@ -110,6 +129,7 @@ impl App {
                         self.source = Some(Source { path, bytes, pages });
                         self.made_with = None;
                         self.problem = None;
+                        self.starting = false;
                         self.status = format!("Opened {name}");
                     }
                     Err(e) => self.problem = Some(format!("{name} could not be opened: {e}")),
@@ -137,6 +157,7 @@ impl App {
             }
         };
         self.range_problem = None;
+        self.job_pages = pages.len();
         self.big = None;
         self.thumbs.clear();
         let all_in_order = pages.len() == source.pages && pages.iter().enumerate().all(|(i, &p)| i == p);
@@ -225,59 +246,336 @@ impl App {
         Some(ctx.load_texture(name, picture, TextureOptions::LINEAR))
     }
 
-    /// Changes to single positions of the layout: empty, another page, or upside down.
-    fn edit_panel(&mut self, ui: &mut egui::Ui) {
-        let side = if self.shown.is_multiple_of(2) { "front" } else { "back" };
-        let sheet = (self.shown / 2 + 1) as u32;
-        let open = std::mem::take(&mut self.edit_open);
-        let mut header = egui::CollapsingHeader::new(format!("Change a position (sheet {sheet}, {side})"));
-        if open {
-            header = header.open(Some(true));
+    /// The size of the result, for the box under the layout settings.
+    fn result_line(&self) -> Option<String> {
+        let sheets = self.sheets.as_ref()?;
+        let n = sheets.count.div_ceil(2);
+        let mut line = format!("{n} sheets · {} sides", sheets.count);
+        if self.draft.layout == "saddle_stitch" {
+            line += &format!(" · {} blanks", (n * 4).saturating_sub(self.job_pages));
         }
-        header.show(ui, |ui| {
-            ui.label("Click the picture to choose a position, or type its number.");
+        Some(line)
+    }
+
+    fn file_name(&self) -> String {
+        self.source.as_ref().and_then(|s| s.path.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default()
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let frame = egui::Frame::new().fill(look::BAR).inner_margin(egui::Margin::symmetric(20, 12)).stroke(egui::Stroke::new(1.0, look::LINE));
+        egui::Panel::top("top").frame(frame).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Position (numbered from the left, then down)");
-                ui.add(egui::DragValue::new(&mut self.new_position).range(1..=99));
-            });
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.new_action, "empty".into(), "Leave empty");
-                ui.selectable_value(&mut self.new_action, "page".into(), "Show page");
-                ui.selectable_value(&mut self.new_action, "rotate180".into(), "Turn upside down");
-            });
-            if self.new_action == "page" {
-                ui.horizontal(|ui| {
-                    ui.label("Page");
-                    ui.add(egui::DragValue::new(&mut self.new_page).range(1..=9999));
-                });
-            }
-            ui.checkbox(&mut self.all_sheets, "Do this on every sheet, not only this one");
-            if ui.button("Add this change").clicked() {
-                self.draft.edits.push(Edit {
-                    side: side.into(),
-                    sheet: if self.all_sheets { None } else { Some(sheet) },
-                    position: self.new_position,
-                    action: self.new_action.clone(),
-                    page: self.new_page,
-                });
-            }
-            let mut remove = None;
-            for (i, e) in self.draft.edits.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    if ui.small_button("Remove").clicked() {
-                        remove = Some(i);
+                ui.label(RichText::new("Imposition Studio").size(18.0).strong());
+                if let Some(source) = &self.source {
+                    egui::Frame::new()
+                        .fill(look::RAISED)
+                        .stroke(egui::Stroke::new(1.0, look::LINE))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(self.file_name()).monospace().size(13.0));
+                            ui.label(RichText::new(format!("{} pp", source.pages)).size(12.0).color(MUTED));
+                        });
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if look::primary(ui, self.sheets.is_some(), "Export imposed PDF…").clicked() {
+                        self.save();
                     }
-                    ui.label(e.describe());
+                    if look::quiet(ui, true, "Save template…").clicked() {
+                        self.save_preset();
+                    }
+                    if look::quiet(ui, true, "Open PDF…").clicked() {
+                        self.open();
+                    }
                 });
-            }
-            if let Some(i) = remove {
-                self.draft.edits.remove(i);
-            }
-            if !self.draft.edits.is_empty() && ui.button("Go back to the preset (remove all changes)").clicked() {
-                self.draft.edits.clear();
+            });
+        });
+    }
+
+    fn rail(&mut self, ui: &mut egui::Ui) {
+        let frame = egui::Frame::new().fill(look::BAR).inner_margin(egui::Margin::symmetric(12, 16)).stroke(egui::Stroke::new(1.0, look::LINE));
+        egui::Panel::left("rail").frame(frame).resizable(false).default_size(176.0).show(ui, |ui| {
+            ui.label(RichText::new("JOB SETUP").size(11.0).color(MUTED));
+            for (tab, name) in [
+                (Tab::Layout, "Layout"),
+                (Tab::Sheet, "Sheet"),
+                (Tab::Pages, "Pages"),
+                (Tab::Marks, "Marks and bleed"),
+                (Tab::Elements, "Elements"),
+                (Tab::Output, "Output"),
+            ] {
+                if look::tab(ui, self.tab == tab, name).clicked() {
+                    self.tab = tab;
+                }
             }
         });
-        ui.separator();
+    }
+
+    fn parameters(&mut self, ui: &mut egui::Ui) {
+        let frame = egui::Frame::new().fill(look::PANEL).inner_margin(egui::Margin::same(20)).stroke(egui::Stroke::new(1.0, look::LINE));
+        egui::Panel::left("parameters").frame(frame).resizable(false).default_size(330.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.tab {
+                Tab::Layout => self.layout_tab(ui),
+                Tab::Sheet => self.sheet_tab(ui),
+                Tab::Pages => self.pages_tab(ui),
+                Tab::Marks => self.marks_tab(ui),
+                Tab::Elements => elements_tab(ui),
+                Tab::Output => self.output_tab(ui),
+            });
+        });
+    }
+
+    fn layout_tab(&mut self, ui: &mut egui::Ui) {
+        look::heading(ui, "Layout");
+        look::caption(ui, "Imposition type");
+        let w = (ui.available_width() - 8.0) / 2.0;
+        egui::Grid::new("types").num_columns(2).spacing([8.0, 8.0]).show(ui, |ui| {
+            for (i, l) in LAYOUTS.iter().enumerate() {
+                if look::choice(ui, self.draft.layout == *l, draft::layout_name(l), w).clicked() {
+                    self.draft.layout = l.to_string();
+                }
+                if i % 2 == 1 {
+                    ui.end_row();
+                }
+            }
+        });
+        let d = &mut self.draft;
+        let grid = d.layout == "sequential" || d.layout == "cut_and_collate";
+        ui.add_enabled_ui(grid, |ui| {
+            look::caption(ui, "Pages across and down");
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut d.cols).range(1..=20));
+                ui.label("×");
+                ui.add(egui::DragValue::new(&mut d.rows).range(1..=20));
+            });
+        });
+        ui.add_space(6.0);
+        ui.checkbox(&mut d.auto_gutter, "Work out the gap between pages");
+        ui.add_enabled_ui(!d.auto_gutter, |ui| length(ui, "Gap", &mut d.gutter, self.inches, 0.0..=200.0));
+        ui.add_enabled_ui(d.layout == "saddle_stitch", |ui| length(ui, "Creep per sheet", &mut d.creep, self.inches, 0.0..=10.0));
+        ui.add_space(12.0);
+        egui::Frame::new().fill(look::BAR).stroke(egui::Stroke::new(1.0, look::LINE)).corner_radius(8).inner_margin(egui::Margin::same(12)).show(
+            ui,
+            |ui| {
+                ui.set_width(ui.available_width());
+                look::caption(ui, "Result");
+                ui.label(RichText::new(self.result_line().unwrap_or_else(|| "Open a PDF to see the result".into())).monospace().size(13.0));
+            },
+        );
+    }
+
+    fn sheet_tab(&mut self, ui: &mut egui::Ui) {
+        look::heading(ui, "Sheet");
+        let d = &mut self.draft;
+        look::caption(ui, "Paper");
+        egui::ComboBox::from_id_salt("paper").selected_text(draft::paper_name(d.sheet_w, d.sheet_h)).width(ui.available_width()).show_ui(ui, |ui| {
+            for (name, w, h) in PAPERS {
+                if ui.selectable_label(draft::paper_name(d.sheet_w, d.sheet_h) == name, name).clicked() {
+                    d.sheet_w = w;
+                    d.sheet_h = h;
+                }
+            }
+        });
+        length(ui, "Width", &mut d.sheet_w, self.inches, 20.0..=5000.0);
+        length(ui, "Height", &mut d.sheet_h, self.inches, 20.0..=5000.0);
+        length(ui, "Margin", &mut d.margin, self.inches, 0.0..=200.0);
+        if look::quiet(ui, true, "Turn the sheet sideways").clicked() {
+            std::mem::swap(&mut d.sheet_w, &mut d.sheet_h);
+        }
+        ui.add_space(8.0);
+        look::caption(ui, "Units");
+        ui.horizontal(|ui| {
+            if look::choice(ui, !self.inches, "mm", 70.0).clicked() {
+                self.inches = false;
+            }
+            if look::choice(ui, self.inches, "inches", 70.0).clicked() {
+                self.inches = true;
+            }
+        });
+    }
+
+    fn pages_tab(&mut self, ui: &mut egui::Ui) {
+        look::heading(ui, "Pages");
+        look::caption(ui, "Which pages (blank for all, or like 7,8,10-12)");
+        ui.add(egui::TextEdit::singleline(&mut self.range).hint_text("all").desired_width(ui.available_width()));
+        ui.checkbox(&mut self.reverse, "Reverse the order");
+        if let Some(problem) = &self.range_problem {
+            ui.colored_label(ui.visuals().error_fg_color, problem);
+        }
+        ui.add_space(10.0);
+        look::heading(ui, "Change a position");
+        let side = if self.shown.is_multiple_of(2) { "front" } else { "back" };
+        let sheet = (self.shown / 2 + 1) as u32;
+        look::caption(ui, &format!("Click a page on the sheet to choose it. Now: sheet {sheet}, {side}."));
+        ui.horizontal(|ui| {
+            ui.label("Position");
+            ui.add(egui::DragValue::new(&mut self.new_position).range(1..=99));
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (id, name) in [("empty", "Leave empty"), ("page", "Show page"), ("rotate180", "Upside down")] {
+                if look::choice(ui, self.new_action == id, name, 0.0).clicked() {
+                    self.new_action = id.into();
+                }
+            }
+        });
+        if self.new_action == "page" {
+            ui.horizontal(|ui| {
+                ui.label("Page");
+                ui.add(egui::DragValue::new(&mut self.new_page).range(1..=9999));
+            });
+        }
+        ui.checkbox(&mut self.all_sheets, "On every sheet, not only this one");
+        if look::quiet(ui, true, "Add this change").clicked() {
+            self.draft.edits.push(Edit {
+                side: side.into(),
+                sheet: if self.all_sheets { None } else { Some(sheet) },
+                position: self.new_position,
+                action: self.new_action.clone(),
+                page: self.new_page,
+            });
+        }
+        let mut remove = None;
+        for (i, e) in self.draft.edits.iter().enumerate() {
+            ui.horizontal(|ui| {
+                if ui.small_button("Remove").clicked() {
+                    remove = Some(i);
+                }
+                ui.label(RichText::new(e.describe()).size(12.0).color(SOFT));
+            });
+        }
+        if let Some(i) = remove {
+            self.draft.edits.remove(i);
+        }
+        if !self.draft.edits.is_empty() && look::quiet(ui, true, "Remove all changes").clicked() {
+            self.draft.edits.clear();
+        }
+    }
+
+    fn marks_tab(&mut self, ui: &mut egui::Ui) {
+        look::heading(ui, "Marks and bleed");
+        let d = &mut self.draft;
+        look::caption(ui, "Crop marks");
+        for c in CROPS {
+            if look::choice(ui, d.crop == c, draft::crop_name(c), ui.available_width()).clicked() {
+                d.crop = c.to_string();
+            }
+        }
+        ui.add_enabled_ui(d.crop != "none", |ui| {
+            length(ui, "Mark offset", &mut d.crop_offset, self.inches, 0.0..=30.0);
+            length(ui, "Mark length", &mut d.crop_length, self.inches, 1.0..=30.0);
+        });
+        ui.add_enabled_ui(d.layout == "saddle_stitch", |ui| ui.checkbox(&mut d.fold, "Fold marks"));
+        ui.add_space(6.0);
+        length(ui, "Bleed", &mut d.bleed, self.inches, 0.0..=50.0);
+    }
+
+    fn output_tab(&mut self, ui: &mut egui::Ui) {
+        look::heading(ui, "Output");
+        if look::primary(ui, self.sheets.is_some(), "Export imposed PDF…").clicked() {
+            self.save();
+        }
+        ui.add_space(8.0);
+        look::caption(ui, "Start from a ready-made setup");
+        for (name, d) in draft::presets() {
+            if look::choice(ui, false, name, ui.available_width()).clicked() {
+                self.draft = d;
+            }
+        }
+        ui.add_space(8.0);
+        look::caption(ui, "Your own setups");
+        ui.horizontal(|ui| {
+            if look::quiet(ui, true, "Save template…").clicked() {
+                self.save_preset();
+            }
+            if look::quiet(ui, true, "Load template…").clicked() {
+                self.load_preset();
+            }
+        });
+        ui.add_space(8.0);
+        ui.label(RichText::new(&self.status).size(12.0).color(MUTED));
+    }
+
+    /// The start screen: pick what is being printed, or drop a PDF.
+    fn quick_start(&mut self, ui: &mut egui::Ui) {
+        let cards = [
+            ("Booklet", "Folded and stitched, with creep and fold marks. Pages are made up to a multiple of 4.", 0),
+            ("Pages across the sheet", "Several pages in order on each sheet, with crop marks.", 2),
+            ("Cut and stack", "Pages laid out so the cut stacks stay in order.", 3),
+            ("Cards and labels", "One page repeated to fill the sheet, with bleed and crop marks.", 4),
+        ];
+        let mut chosen = None;
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(look::GROUND)).show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(48.0);
+                    ui.label(RichText::new("Imposition Studio").size(14.0).color(ACCENT));
+                    ui.label(RichText::new("What are you printing?").size(40.0).strong());
+                    ui.label(
+                        RichText::new("Pick a starting point. Everything stays editable in the workspace, and you can save it as a template.")
+                            .size(16.0)
+                            .color(MUTED),
+                    );
+                    ui.add_space(24.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let room = ui.available_width();
+                        ui.add_space(((room - (cards.len() as f32 * 252.0)) / 2.0).max(0.0));
+                        for (title, text, preset) in cards {
+                            let r = egui::Frame::new()
+                                .fill(look::PANEL)
+                                .stroke(egui::Stroke::new(1.0, look::EDGE))
+                                .corner_radius(12)
+                                .inner_margin(egui::Margin::same(20))
+                                .show(ui, |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_width(210.0);
+                                        ui.set_min_height(130.0);
+                                        ui.label(RichText::new(title).size(20.0).strong().color(look::TEXT));
+                                        ui.label(RichText::new(text).size(14.0).color(SOFT));
+                                    });
+                                });
+                            if r.response.interact(egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                chosen = Some(preset);
+                            }
+                        }
+                    });
+                    ui.add_space(24.0);
+                    egui::Frame::new()
+                        .fill(look::BAR)
+                        .stroke(egui::Stroke::new(1.0, look::EDGE))
+                        .corner_radius(12)
+                        .inner_margin(egui::Margin::same(20))
+                        .show(ui, |ui| {
+                            ui.set_width(1000.0_f32.min(ui.available_width()));
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new("Drop a PDF here").size(18.0).strong());
+                                    look::caption(ui, "Or choose one. It is laid out on press sheets as soon as it opens.");
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if look::primary(ui, true, "Choose PDF").clicked() {
+                                        self.open();
+                                    }
+                                });
+                            });
+                        });
+                    if !self.status.is_empty() {
+                        ui.label(RichText::new(&self.status).color(MUTED));
+                    }
+                });
+            });
+        });
+        if let Some(i) = chosen {
+            if let Some((_, d)) = draft::presets().into_iter().nth(i) {
+                self.draft = d;
+            }
+            self.starting = false;
+        }
+    }
+
+    /// Draws side `n` of the sheets at `dpi`.
+    fn side_label(&self, count: usize) -> String {
+        let sheet = self.shown / 2 + 1;
+        format!("Sheet {sheet} of {} · {} × {} mm", count.div_ceil(2), self.draft.sheet_w.round(), self.draft.sheet_h.round())
     }
 
     fn preview(&mut self, ui: &mut egui::Ui) {
@@ -287,132 +585,167 @@ impl App {
             return;
         }
         let Some(count) = self.sheets.as_ref().map(|s| s.count) else {
-            ui.add_space(40.0);
-            ui.heading("Drop a PDF here, or press Open PDF…");
-            ui.label("It is laid out on press sheets as soon as it is open.");
+            ui.add_space(60.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("Drop a PDF here, or press Open PDF…").size(22.0).strong());
+                ui.label(RichText::new("It is laid out on press sheets as soon as it is open.").color(MUTED));
+            });
             return;
         };
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.view, View::Overview, "All sheets");
-            ui.selectable_value(&mut self.view, View::Single, "One sheet");
-            ui.separator();
-            if self.view == View::Single {
-                if ui.add_enabled(self.shown > 0, egui::Button::new("Previous")).clicked() {
-                    self.shown -= 1;
+            let front = self.shown.is_multiple_of(2);
+            if look::choice(ui, front, "Front", 70.0).clicked() && !front {
+                self.shown -= 1;
+            }
+            if look::choice(ui, !front, "Back", 70.0).clicked() && front && self.shown + 1 < count {
+                self.shown += 1;
+            }
+            ui.label(RichText::new(self.side_label(count)).monospace().size(13.0).color(MUTED));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if look::choice(ui, self.view == View::Overview, "All sides", 0.0).clicked() {
+                    self.view = View::Overview;
                 }
-                ui.label(format!("{} of {}", self.shown + 1, count));
-                if ui.add_enabled(self.shown + 1 < count, egui::Button::new("Next")).clicked() {
-                    self.shown += 1;
+                if look::choice(ui, self.view == View::Single, "One sheet", 0.0).clicked() {
+                    self.view = View::Single;
                 }
-                ui.separator();
-                if ui.button("Fit").clicked() {
+            });
+        });
+        ui.add_space(4.0);
+        match self.view {
+            View::Single => self.single(ui, &ctx),
+            View::Overview => self.overview(ui, &ctx, count),
+        }
+    }
+
+    fn single(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.big.as_ref().is_none_or(|(n, _)| *n != self.shown) {
+            self.big = self.draw(ctx, self.shown, 150.0, "sheet").map(|t| (self.shown, t));
+        }
+        let Some((_, texture)) = &self.big else { return };
+        let (id, size) = (texture.id(), texture.size_vec2());
+        let room = ui.available_size();
+        let fit = (room.x / size.x).min(room.y / size.y).clamp(0.02, 1.0);
+        let scale = if self.zoom == 0.0 { fit } else { fit * self.zoom };
+        let (cols, rows) = match self.draft.layout.as_str() {
+            "saddle_stitch" => (2, 1),
+            "sequential" | "cut_and_collate" => (self.draft.cols, self.draft.rows),
+            _ => (0, 0),
+        };
+        let (sw, sh, margin) = (self.draft.sheet_w as f32, self.draft.sheet_h as f32, self.draft.margin as f32);
+        let mut picked = None;
+        egui::ScrollArea::both().show(ui, |ui| {
+            let response = ui.add(egui::Image::new((id, size * scale)).sense(egui::Sense::click()));
+            if cols == 0 {
+                return;
+            }
+            // The cells are found by dividing the sheet inside its margin into equal parts, which is close
+            // enough to tell which one is meant.
+            let r = response.rect;
+            let inner = egui::Rect::from_min_max(
+                r.min + egui::vec2(r.width() * margin / sw, r.height() * margin / sh),
+                r.max - egui::vec2(r.width() * margin / sw, r.height() * margin / sh),
+            );
+            let (cw, ch) = (inner.width() / cols as f32, inner.height() / rows as f32);
+            if let Some(p) = response.interact_pointer_pos().filter(|_| response.clicked()) {
+                let c = ((p.x - inner.min.x) / cw).floor().clamp(0.0, cols as f32 - 1.0) as u32;
+                let rw = ((p.y - inner.min.y) / ch).floor().clamp(0.0, rows as f32 - 1.0) as u32;
+                picked = Some(rw * cols + c + 1);
+            }
+            if self.tab == Tab::Pages {
+                let at = self.new_position.saturating_sub(1);
+                if at < cols * rows {
+                    let cell =
+                        egui::Rect::from_min_size(inner.min + egui::vec2((at % cols) as f32 * cw, (at / cols) as f32 * ch), egui::vec2(cw, ch));
+                    ui.painter().rect_stroke(cell.shrink(2.0), 2.0, egui::Stroke::new(3.0, MARKS), egui::StrokeKind::Inside);
+                }
+            }
+        });
+        if let Some(p) = picked {
+            self.new_position = p;
+            self.tab = Tab::Pages;
+        }
+    }
+
+    fn overview(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, count: usize) {
+        // A few pictures a frame, so the window stays responsive with many sheets.
+        for n in (0..count).filter(|n| !self.thumbs.contains_key(n)).take(2).collect::<Vec<_>>() {
+            if let Some(t) = self.draw(ctx, n, 40.0, &format!("thumb{n}")) {
+                self.thumbs.insert(n, t);
+            }
+            ctx.request_repaint();
+        }
+        let mut open = None;
+        let per_row = ((ui.available_width() / 280.0).floor() as usize).max(1);
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for row in (0..count).collect::<Vec<_>>().chunks(per_row) {
+                ui.horizontal_top(|ui| {
+                    for &n in row {
+                        ui.vertical(|ui| {
+                            match self.thumbs.get(&n) {
+                                Some(t) => {
+                                    let s = t.size_vec2();
+                                    let scale = (260.0 / s.x).min(1.0);
+                                    if ui.add(egui::Button::image((t.id(), s * scale))).clicked() {
+                                        open = Some(n);
+                                    }
+                                }
+                                None => {
+                                    ui.spinner();
+                                }
+                            }
+                            ui.label(
+                                RichText::new(if n.is_multiple_of(2) { format!("{} · front", n / 2 + 1) } else { format!("{} · back", n / 2 + 1) })
+                                    .size(12.0)
+                                    .color(MUTED),
+                            );
+                        });
+                    }
+                });
+                ui.add_space(8.0);
+            }
+        });
+        if let Some(n) = open {
+            self.shown = n;
+            self.view = View::Single;
+        }
+    }
+
+    /// The strip of sheets under the picture.
+    fn strip(&mut self, ui: &mut egui::Ui) {
+        let Some(count) = self.sheets.as_ref().map(|s| s.count) else { return };
+        if self.view != View::Single {
+            return;
+        }
+        let frame = egui::Frame::new().fill(look::GROUND).inner_margin(egui::Margin::symmetric(20, 10));
+        egui::Panel::bottom("strip").frame(frame).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if look::quiet(ui, true, "Fit").clicked() {
                     self.zoom = 0.0;
                 }
                 let mut z = if self.zoom == 0.0 { 1.0 } else { self.zoom };
-                if ui.add(egui::Slider::new(&mut z, 0.5..=4.0).text("zoom")).changed() {
+                if ui.add(egui::Slider::new(&mut z, 0.5..=4.0).show_value(false)).changed() {
                     self.zoom = z;
                 }
-            } else {
-                ui.label(format!("{count} sheet sides"));
-            }
-        });
-        ui.separator();
-        if self.view == View::Single {
-            self.edit_panel(ui);
-        }
-        match self.view {
-            View::Single => {
-                if self.big.as_ref().is_none_or(|(n, _)| *n != self.shown) {
-                    self.big = self.draw(&ctx, self.shown, 150.0, "sheet").map(|t| (self.shown, t));
-                }
-                let Some((_, texture)) = &self.big else { return };
-                let (id, size) = (texture.id(), texture.size_vec2());
-                let room = ui.available_size();
-                let fit = (room.x / size.x).min(room.y / size.y).clamp(0.02, 1.0);
-                let scale = if self.zoom == 0.0 { fit } else { fit * self.zoom };
-                let (cols, rows) = match self.draft.layout.as_str() {
-                    "saddle_stitch" => (2, 1),
-                    "sequential" | "cut_and_collate" => (self.draft.cols, self.draft.rows),
-                    _ => (0, 0),
-                };
-                let (sw, sh, margin) = (self.draft.sheet_w as f32, self.draft.sheet_h as f32, self.draft.margin as f32);
-                let mut picked = None;
-                egui::ScrollArea::both().show(ui, |ui| {
-                    let response = ui.add(egui::Image::new((id, size * scale)).sense(egui::Sense::click()));
-                    if cols == 0 {
-                        return;
-                    }
-                    // The cells are found by dividing the sheet inside its margin into equal parts, which is close
-                    // enough to tell which one is meant.
-                    let r = response.rect;
-                    let inner = egui::Rect::from_min_max(
-                        r.min + egui::vec2(r.width() * margin / sw, r.height() * margin / sh),
-                        r.max - egui::vec2(r.width() * margin / sw, r.height() * margin / sh),
-                    );
-                    let (cw, ch) = (inner.width() / cols as f32, inner.height() / rows as f32);
-                    if let Some(p) = response.interact_pointer_pos().filter(|_| response.clicked()) {
-                        let c = ((p.x - inner.min.x) / cw).floor().clamp(0.0, cols as f32 - 1.0) as u32;
-                        let rw = ((p.y - inner.min.y) / ch).floor().clamp(0.0, rows as f32 - 1.0) as u32;
-                        picked = Some(rw * cols + c + 1);
-                    }
-                    let at = self.new_position.saturating_sub(1);
-                    let cell =
-                        egui::Rect::from_min_size(inner.min + egui::vec2((at % cols) as f32 * cw, (at / cols) as f32 * ch), egui::vec2(cw, ch));
-                    if at < cols * rows {
-                        ui.painter().rect_stroke(
-                            cell.shrink(2.0),
-                            2.0,
-                            egui::Stroke::new(3.0, egui::Color32::from_rgb(0, 140, 255)),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                });
-                if let Some(p) = picked {
-                    self.new_position = p;
-                    self.edit_open = true;
-                }
-            }
-            View::Overview => {
-                // A few pictures a frame, so the window stays responsive with many sheets.
-                for n in (0..count).filter(|n| !self.thumbs.contains_key(n)).take(2).collect::<Vec<_>>() {
-                    if let Some(t) = self.draw(&ctx, n, 40.0, &format!("thumb{n}")) {
-                        self.thumbs.insert(n, t);
-                    }
-                    ctx.request_repaint();
-                }
-                let mut open = None;
-                let per_row = ((ui.available_width() / 280.0).floor() as usize).max(1);
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for row in (0..count).collect::<Vec<_>>().chunks(per_row) {
-                        ui.horizontal_top(|ui| {
-                            for &n in row {
-                                ui.vertical(|ui| {
-                                    match self.thumbs.get(&n) {
-                                        Some(t) => {
-                                            let s = t.size_vec2();
-                                            let scale = (260.0 / s.x).min(1.0);
-                                            if ui.add(egui::Button::image((t.id(), s * scale))).clicked() {
-                                                open = Some(n);
-                                            }
-                                        }
-                                        None => {
-                                            ui.spinner();
-                                        }
-                                    }
-                                    ui.label(if n.is_multiple_of(2) { format!("{} · front", n / 2 + 1) } else { format!("{} · back", n / 2 + 1) });
-                                });
+                ui.separator();
+                egui::ScrollArea::horizontal().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for sheet in 0..count.div_ceil(2) {
+                            if look::choice(ui, self.shown / 2 == sheet, &format!("Sheet {}", sheet + 1), 88.0).clicked() {
+                                self.shown = (sheet * 2 + self.shown % 2).min(count - 1);
                             }
-                        });
-                        ui.add_space(8.0);
-                    }
+                        }
+                    });
                 });
-                if let Some(n) = open {
-                    self.shown = n;
-                    self.view = View::Single;
-                }
-            }
-        }
+            });
+        });
     }
+}
+
+/// What the Elements section will hold; none of it is built yet, and it says so.
+fn elements_tab(ui: &mut egui::Ui) {
+    look::heading(ui, "Elements");
+    ui.label(RichText::new("Not available yet").strong().color(MARKS));
+    look::caption(ui, "Planned: text and page numbers stuck on pages or sheets, registration marks and colour bars, data from a spreadsheet.");
 }
 
 /// A length stored in millimetres, shown in the chosen unit.
@@ -432,59 +765,6 @@ fn length(ui: &mut egui::Ui, label: &str, mm: &mut f64, inches: bool, range_mm: 
     });
 }
 
-fn settings(ui: &mut egui::Ui, d: &mut Draft, inches: bool) {
-    egui::ComboBox::from_label("Layout").selected_text(draft::layout_name(&d.layout)).show_ui(ui, |ui| {
-        for l in LAYOUTS {
-            ui.selectable_value(&mut d.layout, l.to_string(), draft::layout_name(l));
-        }
-    });
-    ui.add_space(4.0);
-    ui.strong("Sheet");
-    egui::ComboBox::from_label("Paper").selected_text(draft::paper_name(d.sheet_w, d.sheet_h)).show_ui(ui, |ui| {
-        for (name, w, h) in PAPERS {
-            if ui.selectable_label(draft::paper_name(d.sheet_w, d.sheet_h) == name, name).clicked() {
-                d.sheet_w = w;
-                d.sheet_h = h;
-            }
-        }
-    });
-    length(ui, "Width", &mut d.sheet_w, inches, 20.0..=5000.0);
-    length(ui, "Height", &mut d.sheet_h, inches, 20.0..=5000.0);
-    length(ui, "Margin", &mut d.margin, inches, 0.0..=200.0);
-    if ui.button("Turn the sheet sideways").clicked() {
-        std::mem::swap(&mut d.sheet_w, &mut d.sheet_h);
-    }
-    ui.add_space(4.0);
-    let grid = d.layout == "sequential" || d.layout == "cut_and_collate";
-    ui.add_enabled_ui(grid, |ui| {
-        ui.horizontal(|ui| {
-            ui.label("Pages across / down");
-            ui.add(egui::DragValue::new(&mut d.cols).range(1..=20));
-            ui.add(egui::DragValue::new(&mut d.rows).range(1..=20));
-        });
-    });
-    ui.strong("Spacing");
-    ui.checkbox(&mut d.auto_gutter, "Work out the gap between pages");
-    ui.add_enabled_ui(!d.auto_gutter, |ui| length(ui, "Gap", &mut d.gutter, inches, 0.0..=200.0));
-    length(ui, "Bleed", &mut d.bleed, inches, 0.0..=50.0);
-    ui.add_space(4.0);
-    ui.strong("Marks");
-    egui::ComboBox::from_label("Crop marks").selected_text(draft::crop_name(&d.crop)).show_ui(ui, |ui| {
-        for c in CROPS {
-            ui.selectable_value(&mut d.crop, c.to_string(), draft::crop_name(c));
-        }
-    });
-    ui.add_enabled_ui(d.crop != "none", |ui| {
-        length(ui, "Mark offset", &mut d.crop_offset, inches, 0.0..=30.0);
-        length(ui, "Mark length", &mut d.crop_length, inches, 1.0..=30.0);
-    });
-    let booklet = d.layout == "saddle_stitch";
-    ui.add_enabled_ui(booklet, |ui| {
-        ui.checkbox(&mut d.fold, "Fold marks");
-        length(ui, "Creep per sheet", &mut d.creep, inches, 0.0..=10.0);
-    });
-}
-
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let dropped = ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|p| !p.as_os_str().is_empty()));
@@ -492,62 +772,17 @@ impl eframe::App for App {
             self.load(path);
         }
         self.refresh();
-        egui::Panel::left("settings").resizable(false).default_size(310.0).show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.heading("Imposition Studio");
-                ui.horizontal(|ui| {
-                    if ui.button("Open PDF…").clicked() {
-                        self.open();
-                    }
-                    let can_save = self.sheets.is_some();
-                    if ui.add_enabled(can_save, egui::Button::new("Save imposed PDF…")).clicked() {
-                        self.save();
-                    }
-                });
-                match &self.source {
-                    Some(s) => {
-                        ui.label(format!("{} — {} pages", s.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), s.pages))
-                    }
-                    None => ui.label("No file open"),
-                };
-                ui.label(&self.status);
-                ui.separator();
-                ui.strong("Pages");
-                ui.horizontal(|ui| {
-                    ui.label("Range");
-                    ui.add(egui::TextEdit::singleline(&mut self.range).hint_text("all, or e.g. 1-8, 11").desired_width(150.0));
-                });
-                ui.checkbox(&mut self.reverse, "Reverse the order");
-                if let Some(problem) = &self.range_problem {
-                    ui.colored_label(ui.visuals().error_fg_color, problem);
-                }
-                ui.separator();
-                ui.strong("Presets");
-                egui::ComboBox::from_label("Start from").selected_text("Choose…").show_ui(ui, |ui| {
-                    for (name, d) in draft::presets() {
-                        if ui.selectable_label(false, name).clicked() {
-                            self.draft = d;
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("Save preset…").clicked() {
-                        self.save_preset();
-                    }
-                    if ui.button("Load preset…").clicked() {
-                        self.load_preset();
-                    }
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("Units");
-                    ui.selectable_value(&mut self.inches, false, "mm");
-                    ui.selectable_value(&mut self.inches, true, "inches");
-                });
-                settings(ui, &mut self.draft, self.inches);
-            });
-        });
-        egui::CentralPanel::default().show(ui, |ui| self.preview(ui));
+        if self.starting && self.source.is_none() {
+            self.quick_start(ui);
+            return;
+        }
+        self.top_bar(ui);
+        self.rail(ui);
+        self.parameters(ui);
+        self.strip(ui);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(look::GROUND).inner_margin(egui::Margin::same(20)))
+            .show(ui, |ui| self.preview(ui));
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -559,13 +794,14 @@ impl eframe::App for App {
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 820.0]).with_title("Imposition Studio"),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1360.0, 860.0]).with_title("Imposition Studio"),
         ..Default::default()
     };
     eframe::run_native(
         "Imposition Studio",
         options,
         Box::new(|cc| {
+            look::apply(&cc.egui_ctx);
             let saved = cc.storage.and_then(|s| s.get_string("settings")).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
             let mut app = App::new(saved);
             // A file given on the command line (or "Open with") is opened at once.
