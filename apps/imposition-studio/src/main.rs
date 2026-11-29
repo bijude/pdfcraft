@@ -18,6 +18,8 @@ struct Source {
     path: PathBuf,
     bytes: Arc<Vec<u8>>,
     pages: usize,
+    /// The largest page, in millimetres.
+    page_mm: (f64, f64),
 }
 
 /// The sheets made from the source with the current settings, kept open so each side can be drawn on demand.
@@ -126,7 +128,8 @@ impl App {
                 let bytes = Arc::new(bytes);
                 match Session::new().page_count_of(&name, &bytes) {
                     Ok(pages) => {
-                        self.source = Some(Source { path, bytes, pages });
+                        let page_mm = pdfcraft_prepress::largest_page_mm(bytes.clone()).unwrap_or((210.0, 297.0));
+                        self.source = Some(Source { path, bytes, pages, page_mm });
                         self.made_with = None;
                         self.problem = None;
                         self.starting = false;
@@ -696,38 +699,40 @@ impl App {
         let room = ui.available_size();
         let fit = (room.x / size.x).min(room.y / size.y).clamp(0.02, 1.0);
         let scale = if self.zoom == 0.0 { fit } else { fit * self.zoom };
-        let (cols, rows) = match self.draft.layout.as_str() {
-            "saddle_stitch" => (2, 1),
-            "sequential" | "cut_and_collate" => (self.draft.cols, self.draft.rows),
-            _ => (0, 0),
+        let cells = match (&self.source, pdfcraft_prepress::template::Template::from_json(&self.draft.template_json())) {
+            (Some(source), Ok(t)) => pdfcraft_prepress::cell_rects(&t, source.page_mm),
+            _ => Vec::new(),
         };
-        let (sw, sh, margin) = (self.draft.sheet_w as f32, self.draft.sheet_h as f32, self.draft.margin as f32);
+        let (sw, sh) = (self.draft.sheet_w as f32, self.draft.sheet_h as f32);
         let mut picked = None;
         egui::ScrollArea::both().show(ui, |ui| {
             let response = ui.add(egui::Image::new((id, size * scale)).sense(egui::Sense::click()));
-            if cols == 0 {
+            if cells.is_empty() {
                 return;
             }
-            // The cells are found by dividing the sheet inside its margin into equal parts, which is close
-            // enough to tell which one is meant.
+            // Each position's box on the picture; the sheet's bottom edge is where the engine's y starts.
             let r = response.rect;
-            let inner = egui::Rect::from_min_max(
-                r.min + egui::vec2(r.width() * margin / sw, r.height() * margin / sh),
-                r.max - egui::vec2(r.width() * margin / sw, r.height() * margin / sh),
-            );
-            let (cw, ch) = (inner.width() / cols as f32, inner.height() / rows as f32);
+            let boxes: Vec<egui::Rect> = cells
+                .iter()
+                .map(|c| {
+                    let (x, y, w, h) = (c.x as f32, c.y as f32, c.w as f32, c.h as f32);
+                    egui::Rect::from_min_size(
+                        r.min + egui::vec2(r.width() * x / sw, r.height() * (sh - y - h) / sh),
+                        egui::vec2(r.width() * w / sw, r.height() * h / sh),
+                    )
+                })
+                .collect();
             if let Some(p) = response.interact_pointer_pos().filter(|_| response.clicked()) {
-                let c = ((p.x - inner.min.x) / cw).floor().clamp(0.0, cols as f32 - 1.0) as u32;
-                let rw = ((p.y - inner.min.y) / ch).floor().clamp(0.0, rows as f32 - 1.0) as u32;
-                picked = Some(rw * cols + c + 1);
+                // The box under the click, or the nearest one when it lands between them.
+                let near = |b: &egui::Rect| b.center().distance(p);
+                let hit = boxes
+                    .iter()
+                    .position(|b| b.contains(p))
+                    .or_else(|| boxes.iter().enumerate().min_by(|a, b| near(a.1).total_cmp(&near(b.1))).map(|(i, _)| i));
+                picked = hit.map(|i| i as u32 + 1);
             }
-            if self.tab == Tab::Pages {
-                let at = self.new_position.saturating_sub(1);
-                if at < cols * rows {
-                    let cell =
-                        egui::Rect::from_min_size(inner.min + egui::vec2((at % cols) as f32 * cw, (at / cols) as f32 * ch), egui::vec2(cw, ch));
-                    ui.painter().rect_stroke(cell.shrink(2.0), 2.0, egui::Stroke::new(3.0, MARKS), egui::StrokeKind::Inside);
-                }
+            if let (Tab::Pages, Some(cell)) = (self.tab, boxes.get(self.new_position.saturating_sub(1) as usize)) {
+                ui.painter().rect_stroke(cell.shrink(2.0), 2.0, egui::Stroke::new(3.0, MARKS), egui::StrokeKind::Inside);
             }
         });
         if let Some(p) = picked {
@@ -975,7 +980,7 @@ mod tests {
 
     fn app_with(pages: usize) -> App {
         let mut app = App::new(Remembered::default());
-        app.source = Some(Source { path: PathBuf::from("test.pdf"), bytes: Arc::new(pdf(pages)), pages });
+        app.source = Some(Source { path: PathBuf::from("test.pdf"), bytes: Arc::new(pdf(pages)), pages, page_mm: (210.0, 297.0) });
         app
     }
 

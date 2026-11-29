@@ -239,7 +239,7 @@ impl Session {
     /// saddle stitch, sequential, cut and collate or step and repeat, with marks and creep.
     /// Printing must be allowed, and in high quality: the sheets carry the pages as vectors, so a
     /// document that allows only low-resolution printing is refused rather than imposed unchanged.
-    /// Layers print as they are shown. Annotation appearances and signature status are not drawn.
+    /// Layers print as they are shown. Comments and form fields are drawn when the template asks for them; signature status is not.
     pub fn impose_pdf(&self, id: DocId, template: &str) -> Result<Vec<u8>, EditError> {
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
         if !doc.allows_printing() {

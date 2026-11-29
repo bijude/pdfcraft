@@ -316,6 +316,30 @@ fn check_uniform(sizes: &[(f64, f64)]) -> Result<(f64, f64), PrepressError> {
     Ok((w, h))
 }
 
+/// The largest page of a source, in millimetres, as imposed (rotation applied): the size every cell has.
+pub fn largest_page_mm(bytes: std::sync::Arc<Vec<u8>>) -> Option<(f64, f64)> {
+    let src = Document::open(bytes).ok()?;
+    let sizes: Vec<(f64, f64)> = pdfcraft_model::pages(&src).iter().map(|p| p.display_size(&src)).collect();
+    if sizes.is_empty() {
+        return None;
+    }
+    Some((sizes.iter().map(|s| s.0).fold(0.0, f64::max) / PT, sizes.iter().map(|s| s.1).fold(0.0, f64::max) / PT))
+}
+
+/// Where each page position sits on a sheet (millimetres, origin bottom-left, top row first), for pages of
+/// `page_mm`. Empty for one page repeated, whose count depends on the fit. Creep is not applied.
+pub fn cell_rects(t: &Template, page_mm: (f64, f64)) -> Vec<Rect> {
+    let (cols, rows, align) = match t.kind {
+        Kind::SaddleStitch => (2, 1, (0.5, 0.5)),
+        Kind::Sequential | Kind::CutAndCollate => (t.cols, t.rows, t.align),
+        Kind::StepRepeat => return Vec::new(),
+    };
+    if cols == 0 || rows == 0 {
+        return Vec::new();
+    }
+    place_grid((t.sheet_w, t.sheet_h), page_mm, (cols, rows), t.gaps(), t.margin, align)
+}
+
 /// Impose `src` with template `t`. The result is a new, unencrypted PDF.
 pub fn impose(src: &Document, t: &Template) -> Result<Vec<u8>, PrepressError> {
     let pages = pdfcraft_model::pages(src);
@@ -420,4 +444,20 @@ fn finish(src: &Document, mut doc: Document, pages_root: ObjRef, kids: Vec<Objec
         doc.remove_encryption();
     }
     Ok(write_full(&doc, &SaveOptions::default())?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_positions_follow_the_page_size_and_stay_inside_the_sheet() {
+        let t = Template::from_json(r#"{"version":1,"sheet":{"size":[450,320]},"layout":{"kind":"saddle_stitch"}}"#).expect("template");
+        let small = cell_rects(&t, (148.0, 210.0));
+        let big = cell_rects(&t, (210.0, 297.0));
+        assert_eq!(small.len(), 2);
+        assert!(small[0].w < big[0].w, "a smaller page has a smaller box");
+        assert!(small.iter().chain(&big).all(|r| r.x >= 0.0 && r.x + r.w <= 450.0 && r.y >= 0.0 && r.y + r.h <= 320.0));
+        assert!(small[0].x < small[1].x, "the first position is on the left");
+    }
 }
