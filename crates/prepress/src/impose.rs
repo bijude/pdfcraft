@@ -11,7 +11,7 @@ use crate::geometry::CropStyle;
 use crate::layout::{Rotation, best_fit, creep_shift, section_positions, sectioned_saddle_stitch};
 use crate::order::{Cell, cut_and_collate, saddle_stitch, sequential};
 use crate::placement::{Line, Rect, crop_marks, fold_marks, place_grid};
-use crate::template::{Action, Kind, MarkSides, Side, Template};
+use crate::template::{Action, Kind, MarkSides, Mixed, Side, Template};
 
 const PT: f64 = 72.0 / 25.4;
 
@@ -162,6 +162,10 @@ struct Job<'a> {
     sheets: u32,
     forms: &'a [ObjRef],
     to_display: &'a [Matrix],
+    /// Each page's displayed size in points.
+    sizes: &'a [(f64, f64)],
+    /// The size every cell has before rotation, in points.
+    frame: (f64, f64),
 }
 
 /// The content stream and the page indices it draws, for one side.
@@ -186,14 +190,22 @@ fn side_content(job: &Job<'_>, side: &SideSpec, side_flip: &[bool]) -> (String, 
         used.insert(idx);
         let [a, b, cc, d, e, f] = cell_matrix(*r, job.rotated, *flip != t.turn_all);
         let [ua, ub, uc, ud, ue, uf] = inv.0;
+        // A page smaller than its cell sits in the middle of it, shrunk to fit when asked.
+        let (pw, ph) = job.sizes.get(idx).copied().unwrap_or(job.frame);
+        let s = if t.mixed == Mixed::Scale { (job.frame.0 / pw).min(job.frame.1 / ph).min(1.0) } else { 1.0 };
+        let (lx, ly) = ((job.frame.0 - s * pw) / 2.0, (job.frame.1 - s * ph) / 2.0);
         c.push_str(&format!(
-            "q {} {} {} {} {} {} cm {} {} {} {} {} {} cm /P{idx} Do Q\n",
+            "q {} {} {} {} {} {} cm {} 0 0 {} {} {} cm {} {} {} {} {} {} cm /P{idx} Do Q\n",
             n(a),
             n(b),
             n(cc),
             n(d),
             n(e),
             n(f),
+            n(s),
+            n(s),
+            n(lx),
+            n(ly),
             n(ua),
             n(ub),
             n(uc),
@@ -233,7 +245,7 @@ fn side_content(job: &Job<'_>, side: &SideSpec, side_flip: &[bool]) -> (String, 
 fn check_uniform(sizes: &[(f64, f64)]) -> Result<(f64, f64), PrepressError> {
     let Some(&(w, h)) = sizes.first() else { return invalid("the source has no pages") };
     if sizes.iter().any(|&(pw, ph)| (pw - w).abs() > 0.5 * PT || (ph - h).abs() > 0.5 * PT) {
-        return invalid("mixed page sizes are not supported yet");
+        return invalid("the pages are not all one size; choose how to handle mixed sizes (centre or shrink to fit)");
     }
     Ok((w, h))
 }
@@ -242,7 +254,16 @@ fn check_uniform(sizes: &[(f64, f64)]) -> Result<(f64, f64), PrepressError> {
 pub fn impose(src: &Document, t: &Template) -> Result<Vec<u8>, PrepressError> {
     let pages = pdfcraft_model::pages(src);
     let sizes: Vec<(f64, f64)> = pages.iter().map(|p| p.display_size(src)).collect();
-    let (pw_pt, ph_pt) = check_uniform(&sizes)?;
+    let (pw_pt, ph_pt) = if t.mixed == Mixed::Refuse {
+        check_uniform(&sizes)?
+    } else {
+        let widest = sizes.iter().map(|s| s.0).fold(0.0, f64::max);
+        let tallest = sizes.iter().map(|s| s.1).fold(0.0, f64::max);
+        if sizes.is_empty() {
+            return invalid("the source has no pages");
+        }
+        (widest, tallest)
+    };
     let (pw, ph) = (pw_pt / PT, ph_pt / PT);
     let count = u32::try_from(pages.len()).map_err(|_| PrepressError::Invalid("too many pages".into()))?;
     let gutter = t.gaps();
@@ -280,7 +301,7 @@ pub fn impose(src: &Document, t: &Template) -> Result<Vec<u8>, PrepressError> {
         f.set(b"Encoding".to_vec(), Object::name("WinAnsiEncoding"));
         Some(doc.add(Object::Dict(f)))
     };
-    let job = Job { t, cols, rows, cell_mm, rotated, gutter, sheets, forms: &forms, to_display: &to_display };
+    let job = Job { t, cols, rows, cell_mm, rotated, gutter, sheets, forms: &forms, to_display: &to_display, sizes: &sizes, frame: (pw_pt, ph_pt) };
 
     let pages_root = doc.add(Object::Null);
     let mut kids = Vec::new();

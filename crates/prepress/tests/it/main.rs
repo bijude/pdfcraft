@@ -7,6 +7,12 @@ use pdfcraft_prepress::{impose, template::Template};
 
 /// An A4 source whose page `i` draws the text `i`, written by hand with correct offsets.
 fn source(pages: usize) -> Vec<u8> {
+    source_sized(&vec![(595, 842); pages])
+}
+
+/// A source with one page per entry, each of the given size in points.
+fn source_sized(sizes: &[(u32, u32)]) -> Vec<u8> {
+    let pages = sizes.len();
     let mut out = b"%PDF-1.4\n".to_vec();
     let mut offsets = Vec::new();
     let mut obj = |out: &mut Vec<u8>, body: String| {
@@ -17,10 +23,10 @@ fn source(pages: usize) -> Vec<u8> {
     let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", 4 + i * 2)).collect();
     obj(&mut out, format!("<< /Type /Pages /Kids [{}] /Count {pages} >>", kids.join(" ")));
     obj(&mut out, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into());
-    for i in 0..pages {
+    for (i, (w, h)) in sizes.iter().enumerate() {
         obj(
             &mut out,
-            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>", 5 + i * 2),
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>", 5 + i * 2),
         );
         let c = format!("BT /F1 40 Tf 100 400 Td ({}) Tj ET", i + 1);
         obj(&mut out, format!("<< /Length {} >>\nstream\n{c}\nendstream", c.len()));
@@ -117,6 +123,16 @@ fn page_numbers_and_sheet_labels_are_drawn_where_asked() {
     assert_eq!(s.len(), 2);
     assert!(s[0].contains("(p1) Tj") && s[0].contains("(p2) Tj") && s[0].contains("(1/2) Tj"));
     assert!(s[1].contains("(p3) Tj") && s[1].contains("(2/2) Tj"));
+}
+
+#[test]
+fn pages_of_different_sizes_are_refused_unless_asked_for() {
+    let src = Document::open(Arc::new(source_sized(&[(595, 842), (420, 595), (595, 842)]))).expect("source opens");
+    let plain = template(r#"{"version":1,"sheet":{"size":[450,320]},"layout":{"kind":"sequential","cols":2,"rows":1}}"#);
+    assert!(impose(&src, &plain).is_err());
+    let shrink = template(r#"{"version":1,"sheet":{"size":[450,320]},"layout":{"kind":"sequential","cols":2,"rows":1,"mixed_sizes":"scale"}}"#);
+    let out = drawn(impose(&src, &shrink).expect("imposes"));
+    assert_eq!(out[0], vec![1, 2]);
 }
 
 #[test]

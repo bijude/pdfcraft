@@ -33,6 +33,17 @@ pub struct Override {
     pub action: Action,
 }
 
+/// What to do when the source's pages are not all one size. Every page gets a cell as big as the largest page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mixed {
+    /// Refuse, saying so.
+    Refuse,
+    /// Centre each page in its cell at its own size.
+    Centre,
+    /// Shrink each page to fit its cell (never enlarge), centred.
+    Scale,
+}
+
 /// Which sides of a sheet carry the printer's marks. A one-sided job has only a front.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarkSides {
@@ -71,6 +82,7 @@ pub struct Template {
     pub align: (f64, f64),
     /// Turn every page half way round.
     pub turn_all: bool,
+    pub mixed: Mixed,
 }
 
 fn n(j: &J, path: &[&str]) -> Option<f64> {
@@ -201,6 +213,12 @@ impl Template {
                 None => (0.5, 0.5),
             },
             turn_all: layout.get("turn_all").and_then(J::bool).unwrap_or(false),
+            mixed: match layout.get("mixed_sizes").and_then(J::str) {
+                None | Some("refuse") => Mixed::Refuse,
+                Some("centre") => Mixed::Centre,
+                Some("scale") => Mixed::Scale,
+                Some(o) => return Err(format!("unknown mixed_sizes {o}")),
+            },
         })
     }
 

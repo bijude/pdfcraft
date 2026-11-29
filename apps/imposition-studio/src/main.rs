@@ -441,6 +441,14 @@ impl App {
         look::caption(ui, "Which pages (blank for all, or like 7,8,10-12)");
         ui.add(egui::TextEdit::singleline(&mut self.range).hint_text("all").desired_width(ui.available_width()));
         ui.checkbox(&mut self.reverse, "Reverse the order");
+        ui.add_space(6.0);
+        look::caption(ui, "If the pages are not all one size");
+        for (key, name) in [("scale", "Shrink each to fit its place"), ("centre", "Centre each at its own size"), ("refuse", "Stop and tell me")] {
+            if look::choice(ui, self.draft.mixed_sizes == key, name, ui.available_width()).clicked() {
+                self.draft.mixed_sizes = key.to_owned();
+            }
+        }
+        ui.add_space(6.0);
         if let Some(problem) = &self.range_problem {
             ui.colored_label(ui.visuals().error_fg_color, problem);
         }
