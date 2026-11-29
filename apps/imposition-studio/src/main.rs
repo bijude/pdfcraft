@@ -350,14 +350,10 @@ impl App {
                         r.max - egui::vec2(r.width() * margin / sw, r.height() * margin / sh),
                     );
                     let (cw, ch) = (inner.width() / cols as f32, inner.height() / rows as f32);
-                    if response.clicked() {
-                        if let Some(p) = response.interact_pointer_pos() {
-                            let (c, rw) = (
-                                ((p.x - inner.min.x) / cw).floor().clamp(0.0, cols as f32 - 1.0) as u32,
-                                ((p.y - inner.min.y) / ch).floor().clamp(0.0, rows as f32 - 1.0) as u32,
-                            );
-                            picked = Some(rw * cols + c + 1);
-                        }
+                    if let Some(p) = response.interact_pointer_pos().filter(|_| response.clicked()) {
+                        let c = ((p.x - inner.min.x) / cw).floor().clamp(0.0, cols as f32 - 1.0) as u32;
+                        let rw = ((p.y - inner.min.y) / ch).floor().clamp(0.0, rows as f32 - 1.0) as u32;
+                        picked = Some(rw * cols + c + 1);
                     }
                     let at = self.new_position.saturating_sub(1);
                     let cell =
